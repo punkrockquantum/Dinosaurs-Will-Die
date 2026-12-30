@@ -20,13 +20,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-latest]
+        os: [windows-latest, macos-latest, macos-15-intel, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     env:
       PLAYBOOK_UNATTENDED: "1"
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false # The test below deletes this uv, which saving the cache would need.
       - run: uv run python installer/build.py --url http://127.0.0.1:8123 --out site
       - name: Install without uv, as a new user would
         shell: bash
