@@ -127,3 +127,36 @@ def test_finishing_an_action_measures_the_change():
     action = decide(record, update).actions[0]
     assert action.done_on == TODAY
     assert action.result_score > action.baseline_score
+
+
+@needs_node
+def test_browser_office365_pull_filters_and_extracts():
+    script = """
+    const account = { slug: 'northwind-cloud', name: 'Northwind Cloud', aliases: ['Northwind'], domains: ['northwind.example'] };
+    const graphAll = async (path) => {
+      if (path.startsWith('/me/messages')) return [
+        { id: '1', subject: 'Northwind renewal', from: { emailAddress: { name: 'Priya', address: 'p@northwind.example' } },
+          receivedDateTime: '2026-05-28T10:00:00Z', uniqueBody: { content: 'Northwind wants to discuss the renewal soon.' },
+          webLink: 'https://outlook.office.com/m/1', sensitivity: 'normal' },
+        { id: '2', subject: 'Private Northwind note', from: { emailAddress: { name: 'Priya', address: 'p@northwind.example' } },
+          receivedDateTime: '2026-05-28T10:00:00Z', uniqueBody: { content: 'Northwind delay on delivery.' },
+          webLink: 'https://outlook.office.com/m/2', sensitivity: 'confidential' },
+      ];
+      if (path.startsWith('/me/chats')) return [{ id: 'c1', topic: 'Northwind delivery', webUrl: 'https://teams.microsoft.com/c/1' }];
+      if (path.startsWith('/chats/c1/messages')) return [
+        { id: 'm1', messageType: 'message', createdDateTime: '2026-05-29T12:00:00Z',
+          from: { user: { displayName: 'Tom' } }, body: { content: '<p>There is a delay on Frankfurt.</p>' }, webUrl: 'https://teams.microsoft.com/m/1' },
+      ];
+      if (path.startsWith('/me/calendarView')) return [
+        { id: 'e1', subject: 'Northwind QBR', start: { dateTime: '2026-05-20T14:00:00' }, attendees: [{ emailAddress: { address: 'p@northwind.example' } }],
+          webLink: 'https://outlook.office.com/e/1', sensitivity: 'normal', isCancelled: false },
+      ];
+      return [];
+    };
+    m.pullOffice365Graph(account, graphAll, '2026-06-01', 90).then((r) => console.log(JSON.stringify(r)));
+    """
+    result = node(script, {})
+    assert result["notes"] == []
+    systems = {f["source"]["system"] for f in result["facts"]}
+    assert systems == {"outlook", "teams", "calendar"}
+    assert all("Private" not in f["source"]["label"] for f in result["facts"])

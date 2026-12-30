@@ -78,7 +78,203 @@
     return next;
   }
 
-  if (typeof module !== 'undefined' && module.exports) { module.exports = { score, decide }; return; }
+  const FRESH_DAYS = { person: 365, opportunity: 60, risk: 60, interaction: 120, commitment: 180, metric: 90, profile: 730, news: 180 };
+  const TRUST = { clari: 4, manual: 3, excel: 3, calendar: 3, outlook: 2, teams: 2, web: 1 };
+  const KEYWORD_RULES = [
+    [/\brenew(al|ing)?\b/i, 'commitment', 'renewal', null],
+    [/\b(delay|slip|late|outage|escalat\w+|concern\w*|unhappy|frustrated)\b/i, 'risk', 'delivery concern', -0.6],
+    [/\b(expan\w+|additional capacity|new site|more capacity)\b/i, 'opportunity', 'expansion interest', 0.5],
+    [/\b(thank you|great work|pleased|impressed|delighted)\b/i, 'interaction', 'positive feedback', 0.8],
+  ];
+  const addDays = (iso, delta) => new Date(Date.parse(iso + 'T12:00:00Z') + delta * 86400000).toISOString().slice(0, 10);
+  const shortExcerpt = (text) => {
+    const clean = String(text || '').trim().replace(/\s+/g, ' ');
+    return clean.length <= 300 ? clean : clean.slice(0, 297) + '...';
+  };
+  const plainHtml = (value) => String(value || '')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ').replace(/&amp;/gi, '&').replace(/&lt;/gi, '<').replace(/&gt;/gi, '>').replace(/&quot;/gi, '"').replace(/&#39;/g, "'")
+    .replace(/\s+/g, ' ').trim();
+  const mentionedIn = (account, text) => {
+    const names = [account.name, ...(account.aliases || []), ...(account.domains || [])];
+    return names.some((n) => {
+      const term = (n || '').trim();
+      if (!term) return false;
+      const esc = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return new RegExp(`(?<!\\w)${esc}(?!\\w)`, 'i').test(text || '');
+    });
+  };
+  const factKey = (f) => `${f.kind}|${f.key}|${(f.value || '').trim().toLowerCase()}|${f.source.url || f.source.label}`;
+
+  function factsByKeyword(messages, makeId = () => Math.random().toString(16).slice(2, 18)) {
+    const facts = [];
+    for (const msg of messages) {
+      for (const sentence of String(msg.text || '').split(/(?<=[.!?])\s+|\n/)) {
+        const s = sentence.trim();
+        if (!s) continue;
+        for (const [pattern, kind, key, sentiment] of KEYWORD_RULES) {
+          if (pattern.test(s)) {
+            facts.push({
+              id: makeId(), kind, key, title: key[0].toUpperCase() + key.slice(1),
+              value: s.slice(0, 200), excerpt: shortExcerpt(s), sentiment,
+              severity: kind === 'risk' ? 'Medium' : null, senior: false, due: null, owner: '',
+              observed_on: msg.sent_on, source: msg.source,
+            });
+            break;
+          }
+        }
+      }
+    }
+    return facts;
+  }
+
+  function checkFact(fact, account, record, todayStr, aboutAccount = false) {
+    const flags = [];
+    const add = (code, level, message) => flags.push({ code, level, message });
+    if (!fact.observed_on) add('no_date', 'warn', 'The source gives no date, so its age is unknown.');
+    else if (fact.observed_on > todayStr) add('future_date', 'block', `Dated in the future (${fact.observed_on}).`);
+    else if (days(fact.observed_on, todayStr) > FRESH_DAYS[fact.kind]) {
+      const age = days(fact.observed_on, todayStr);
+      add('stale', 'warn', `${age} days old; this kind of information usually lasts ${FRESH_DAYS[fact.kind]} days.`);
+    }
+    const text = `${fact.title} ${fact.value} ${fact.excerpt || ''} ${fact.source.label} ${fact.source.url || ''}`;
+    if (!aboutAccount && !mentionedIn(account, text)) add('not_about_account', 'warn', `Nothing in this item mentions ${account.name}.`);
+    const current = fact.kind === 'interaction' ? null : record.facts.find((f) => f.kind === fact.kind && f.key === fact.key);
+    if (current && current.value.trim().toLowerCase() !== fact.value.trim().toLowerCase()) {
+      const older = fact.observed_on && current.observed_on && fact.observed_on < current.observed_on;
+      const weaker = TRUST[fact.source.system] < TRUST[current.source.system];
+      if (older) add('older_than_approved', 'block', `Older than the approved value "${current.value}".`);
+      else if (weaker) add('conflict', 'warn', `Disagrees with "${current.value}" from a stronger source (${current.source.system}).`);
+      else add('replaces', 'info', `Replaces the approved value "${current.value}".`);
+    }
+    if (fact.source.system === 'web') add('public_source', 'info', 'Public web information. Open the link before approving.');
+    return flags;
+  }
+
+  function advise(flags) {
+    const levels = new Set(flags.map((f) => f.level));
+    return levels.has('block') ? 'reject' : levels.has('warn') ? 'review' : 'approve';
+  }
+
+  function ruleActions(record, todayStr, makeId = () => Math.random().toString(16).slice(2, 18)) {
+    const found = [];
+    const taken = new Set(record.actions.map((a) => a.title.toLowerCase()));
+    const add = (title, why, priority, dueIn, evidence) => {
+      if (taken.has(title.toLowerCase())) return;
+      taken.add(title.toLowerCase());
+      found.push({
+        id: makeId(), title: title.slice(0, 200), why: why.slice(0, 600), priority, owner: '',
+        due: addDays(todayStr, dueIn), status: 'Not Started', outcome: '', evidence, baseline_score: null, result_score: null, done_on: null,
+      });
+    };
+    const meetings = record.facts.filter((f) => f.kind === 'interaction' && f.observed_on);
+    if (meetings.length) {
+      const last = meetings.reduce((a, b) => (a.observed_on > b.observed_on ? a : b));
+      const gap = days(last.observed_on, todayStr);
+      if (gap > 30) add('Book a customer catch-up', `The last recorded contact was ${gap} days ago.`, 'High', 7, [last.id]);
+    }
+    for (const r of record.facts.filter((f) => f.kind === 'risk' && f.severity === 'High')) {
+      add(`Agree a plan for: ${r.title}`, `This is an open high-severity risk. ${r.value}`, 'High', 7, [r.id]);
+    }
+    for (const item of record.facts.filter((f) => (f.kind === 'commitment' || f.kind === 'opportunity') && f.due)) {
+      const d = days(todayStr, item.due);
+      if (d >= 0 && d <= 120) {
+        add(`Prepare for ${item.title} on ${item.due}`, `It is due in ${d} days. ${item.value}`, d <= 45 ? 'High' : 'Medium', Math.max(1, Math.min(14, d)), [item.id]);
+      }
+    }
+    const people = record.facts.filter((f) => f.kind === 'person');
+    if (people.length && !people.some((p) => p.senior)) {
+      add('Identify a senior sponsor at the customer', 'None of the approved contacts is a director or above.', 'Medium', 30, people.map((p) => p.id));
+    }
+    const old = record.facts.filter((f) => ['opportunity', 'risk', 'commitment'].includes(f.kind) && f.observed_on && days(f.observed_on, todayStr) > FRESH_DAYS[f.kind]);
+    if (old.length) {
+      add('Confirm out-of-date account details', `${old.length} approved items are past their usual lifetime: ${old.slice(0, 4).map((f) => f.title).join(', ')}`, 'Medium', 14, old.map((f) => f.id));
+    }
+    return found;
+  }
+
+  async function pullOffice365Graph(account, graphAll, todayStr, lookbackDays = 90, makeId = () => Math.random().toString(16).slice(2, 18)) {
+    const since = addDays(todayStr, -lookbackDays);
+    const term = account.name.replace(/["\\]/g, ' ').trim();
+    const messages = [];
+    const facts = [];
+    const notes = [];
+    const parts = [
+      ['Outlook', async () => {
+        const q = new URLSearchParams({
+          $search: `"${term}"`, $select: 'id,subject,from,receivedDateTime,uniqueBody,webLink,sensitivity', $top: '25',
+        });
+        const rows = await graphAll(`/me/messages?${q}`, 40, { Prefer: 'outlook.body-content-type="text"' });
+        for (const row of rows) {
+          const sent = (row.receivedDateTime || '').slice(0, 10);
+          if (!sent || sent < since || ['private', 'personal', 'confidential'].includes(row.sensitivity)) continue;
+          const sender = (row.from && row.from.emailAddress) || {};
+          const text = `Subject: ${row.subject || ''}\n${(row.uniqueBody && row.uniqueBody.content) || ''}`;
+          if (!mentionedIn(account, `${text} ${sender.address || ''}`)) continue;
+          const label = `Email from ${sender.name || 'unknown'}: ${row.subject || 'no subject'}`.slice(0, 300);
+          const url = /^https:\/\//.test(row.webLink || '') ? row.webLink : '';
+          messages.push({ id: row.id, text: text.slice(0, 6000), sent_on: sent, source: { system: 'outlook', label, url } });
+        }
+      }],
+      ['Teams chats', async () => {
+        const chats = await graphAll('/me/chats?$top=50', 30);
+        for (const chat of chats) {
+          const q = new URLSearchParams({
+            $top: '50', $orderby: 'lastModifiedDateTime desc', $filter: `lastModifiedDateTime gt ${since}T00:00:00.000Z`,
+          });
+          const rows = await graphAll(`/chats/${chat.id}/messages?${q}`, 50);
+          const about = mentionedIn(account, chat.topic || '');
+          for (const row of rows) {
+            const text = plainHtml(row.body && row.body.content);
+            if (row.messageType !== 'message' || !text) continue;
+            if (!about && !mentionedIn(account, text)) continue;
+            const sender = (row.from && row.from.user && row.from.user.displayName) || 'unknown';
+            const rawUrl = row.webUrl || chat.webUrl || '';
+            const url = /^https:\/\//.test(rawUrl) ? rawUrl : '';
+            messages.push({ id: row.id, text: text.slice(0, 6000), sent_on: (row.createdDateTime || '').slice(0, 10), source: { system: 'teams', label: `Teams chat, ${sender}`.slice(0, 300), url } });
+          }
+        }
+      }],
+      ['Calendar', async () => {
+        const q = new URLSearchParams({
+          startDateTime: `${since}T00:00:00Z`, endDateTime: `${todayStr}T23:59:59Z`,
+          $select: 'id,subject,start,attendees,webLink,sensitivity,isCancelled', $top: '100',
+        });
+        const rows = await graphAll(`/me/calendarView?${q}`, 500);
+        for (const row of rows) {
+          const guests = (row.attendees || []).map((a) => a.emailAddress || {});
+          const who = guests.map((g) => g.address || '').join(' ');
+          if (row.isCancelled || ['private', 'personal', 'confidential'].includes(row.sensitivity)) continue;
+          if (!mentionedIn(account, `${row.subject || ''} ${who}`)) continue;
+          const day = ((row.start && row.start.dateTime) || '').slice(0, 10);
+          if (!day) continue;
+          const title = `Meeting: ${row.subject || 'no subject'}`.slice(0, 200);
+          const url = /^https:\/\//.test(row.webLink || '') ? row.webLink : '';
+          facts.push({
+            id: makeId(), kind: 'interaction', key: `meeting ${day} ${title}`.toLowerCase().slice(0, 120),
+            title, value: `${guests.length} invited`, excerpt: '', sentiment: null, severity: null,
+            senior: false, due: null, owner: '', observed_on: day,
+            source: { system: 'calendar', label: 'Outlook calendar', url },
+          });
+        }
+      }],
+    ];
+    let failed = 0;
+    for (const [name, run] of parts) {
+      try { await run(); } catch (e) {
+        failed += 1;
+        const reason = e && (e.status === 401 || e.status === 403) ? 'permission was refused' : `error ${(e && e.status) || 'unknown'}`;
+        notes.push(`${name} could not be read: ${reason}`);
+      }
+    }
+    if (failed === parts.length) throw Error('Office 365 could not be read. ' + notes.join('; '));
+    return { facts: [...factsByKeyword(messages, makeId), ...facts], notes };
+  }
+
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = { score, decide, mentionedIn, factsByKeyword, checkFact, advise, ruleActions, pullOffice365Graph };
+    return;
+  }
 
   // ---- Storage ----
 
@@ -91,6 +287,162 @@
     412: 'Someone else changed this first. Reload and try again.',
     413: 'The file is larger than 10 MB.',
   })[status] || `The request failed (error ${status}).`;
+
+  function browserDemoStore() {
+    const KEY = 'playbook_browser_demo_v1';
+    const ROLE_KEY = 'playbook_browser_demo_role_v1';
+    const ROLES = { superuser: { name: 'alex@sample.example', role: 'SuperUser' }, contributor: { name: 'sam@sample.example', role: 'Contributor' }, viewer: { name: 'jordan@sample.example', role: 'Viewer' } };
+    const src = (system, label) => ({ system, label: `Sample: ${label}`, url: '' });
+    const seed = () => {
+      const t = today();
+      const ago = (n) => addDays(t, -n);
+      const mk = (record) => {
+        const s = score(record, t).value;
+        record.actions[0].baseline_score = s;
+        record.history = [{ date: t, score: s, reason: 'Sample data created' }];
+        return record;
+      };
+      const northwind = mk({
+        account: { slug: 'northwind-cloud', name: 'Northwind Cloud', aliases: ['Northwind'], domains: ['northwind.example'], clari_opportunities: [] },
+        facts: [
+          { id: newId(), kind: 'person', key: 'priya raman', title: 'Priya Raman', value: 'VP Infrastructure', senior: true, observed_on: ago(40), excerpt: '', sentiment: null, severity: null, due: null, owner: '', source: src('excel', 'stakeholder report') },
+          { id: newId(), kind: 'person', key: 'tom ellis', title: 'Tom Ellis', value: 'Network Architect', senior: false, observed_on: ago(12), excerpt: '', sentiment: null, severity: null, due: null, owner: '', source: src('excel', 'stakeholder report') },
+          { id: newId(), kind: 'opportunity', key: 'emea expansion', title: 'EMEA expansion', value: 'Solution design · 2.4 MW across Frankfurt and London', senior: false, observed_on: ago(9), excerpt: '', sentiment: null, severity: null, due: addDays(t, 75), owner: '', source: src('clari', 'opportunity') },
+          { id: newId(), kind: 'interaction', key: 'quarterly review', title: 'Quarterly business review', value: 'Roadmap and capacity discussed', senior: false, observed_on: ago(18), excerpt: '', sentiment: 0.6, severity: null, due: null, owner: '', source: src('calendar', 'meeting') },
+          { id: newId(), kind: 'risk', key: 'cooling design', title: 'Liquid cooling design not agreed', value: 'Customer has not confirmed rack density above 50 kW', senior: false, observed_on: ago(9), excerpt: '', sentiment: null, severity: 'High', due: null, owner: '', source: src('teams', 'project chat') },
+        ],
+        actions: [{ id: newId(), title: 'Confirm rack density with the customer', why: 'The cooling design depends on it.', priority: 'High', owner: 'Solutions Engineering', due: addDays(t, 10), status: 'In Progress', outcome: '', evidence: [], baseline_score: null, result_score: null, done_on: null }],
+        playbook: null, history: [], audit: [],
+      });
+      const fabrikam = mk({
+        account: { slug: 'fabrikam-ai', name: 'Fabrikam AI', aliases: ['Fabrikam'], domains: ['fabrikam.example'], clari_opportunities: [] },
+        facts: [
+          { id: newId(), kind: 'person', key: 'lena ortiz', title: 'Lena Ortiz', value: 'Procurement Manager', senior: false, observed_on: ago(150), excerpt: '', sentiment: null, severity: null, due: null, owner: '', source: src('excel', 'stakeholder report') },
+          { id: newId(), kind: 'interaction', key: 'site visit', title: 'Site visit', value: 'Customer raised concerns about delivery dates', senior: false, observed_on: ago(82), excerpt: '', sentiment: -0.4, severity: null, due: null, owner: '', source: src('calendar', 'meeting') },
+          { id: newId(), kind: 'opportunity', key: 'ashburn cluster', title: 'Ashburn training cluster', value: 'Qualification · 6 MW', senior: false, observed_on: ago(70), excerpt: '', sentiment: null, severity: null, due: null, owner: '', source: src('clari', 'opportunity') },
+        ],
+        actions: [{ id: newId(), title: 'Send a revised delivery schedule', why: 'Promised at the last site visit.', priority: 'High', owner: 'Account Team', due: ago(20), status: 'Not Started', outcome: '', evidence: [], baseline_score: null, result_score: null, done_on: null }],
+        playbook: null, history: [], audit: [],
+      });
+      const files = {};
+      for (const rec of [northwind, fabrikam]) files[`approved/${rec.account.slug}.json`] = { body: JSON.stringify(rec), etag: newId(), author: 'sample' };
+      return files;
+    };
+    let files;
+    try { files = JSON.parse(sessionStorage.getItem(KEY) || 'null') || seed(); } catch { files = seed(); }
+    const save = () => { try { sessionStorage.setItem(KEY, JSON.stringify(files)); } catch {} };
+    let user = null;
+    try { user = JSON.parse(sessionStorage.getItem(ROLE_KEY) || 'null'); } catch {}
+    const writeFile = (path, body, etag) => {
+      const existing = files[path];
+      if (etag && (!existing || existing.etag !== etag)) throw new StoreError(explain(412), 412);
+      if (!etag && existing && path.startsWith('approved/')) throw new StoreError(explain(409), 409);
+      files[path] = { body: typeof body === 'string' ? body : '', etag: newId(), author: (user && user.name) || 'demo' };
+      save();
+    };
+    const queueProposals = (record, facts, aboutAccount) => {
+      const known = new Set(record.facts.map(factKey));
+      for (const [p, entry] of Object.entries(files)) {
+        if (!p.startsWith('proposals/')) continue;
+        const prop = JSON.parse(entry.body);
+        if (prop.account === record.account.slug && prop.type === 'fact') known.add(factKey(prop.payload));
+      }
+      let added = 0;
+      for (const f of facts) {
+        const fp = factKey(f);
+        if (known.has(fp)) continue;
+        known.add(fp);
+        const flags = checkFact(f, record.account, record, today(), aboutAccount);
+        const id = newId();
+        writeFile(`proposals/${record.account.slug}--${id}.json`, JSON.stringify({
+          id, account: record.account.slug, type: 'fact', payload: f, flags, advice: advise(flags), fingerprint: fp, submitted_at: new Date().toISOString(),
+        }));
+        added += 1;
+      }
+      return added;
+    };
+    const runDemoJob = (jobPath, job) => {
+      const recEntry = files[`approved/${job.account}.json`];
+      if (!recEntry) return;
+      const record = JSON.parse(recEntry.body);
+      const t = today();
+      const name = record.account.name;
+      if (job.type === 'office365') {
+        const msgs = [
+          { id: '0', text: `Hi team, ${name} would like to discuss the renewal before the end of next quarter. They are pleased with the support so far.`, sent_on: addDays(t, -3), source: src('outlook', `Email about ${name} renewal`) },
+          { id: '1', text: `The ${name} team is concerned about a delay to the Frankfurt cross-connects.`, sent_on: addDays(t, -6), source: src('teams', 'Teams chat, delivery team') },
+          { id: '2', text: `${name} asked about additional capacity in Singapore.`, sent_on: addDays(t, -210), source: src('outlook', `Email about ${name} capacity`) },
+        ];
+        const added = queueProposals(record, factsByKeyword(msgs, newId), true);
+        job.status = 'done';
+        job.message = added ? `${added} sample items sent for approval. No real mailbox was read.` : 'No new sample items.';
+      } else if (job.type === 'clari') {
+        const fact = { id: newId(), kind: 'opportunity', key: 'interconnection upgrade', title: 'Interconnection upgrade', value: 'Proposal · amount 480000', excerpt: '', sentiment: null, severity: null, senior: false, due: addDays(t, 60), owner: '', observed_on: t, source: src('clari', 'opportunity') };
+        const added = queueProposals(record, [fact], true);
+        job.status = 'done';
+        job.message = added ? '1 sample opportunity sent for approval. Clari was not contacted.' : 'No new sample items.';
+      } else if (job.type === 'research') {
+        const items = [
+          { id: newId(), kind: 'news', key: 'regional expansion', title: `${name} announces regional expansion`, value: 'Plans two new European regions next year', excerpt: '', sentiment: 0.3, severity: null, senior: false, due: null, owner: '', observed_on: addDays(t, -14), source: src('web', 'press release') },
+          { id: newId(), kind: 'news', key: 'old funding round', title: `${name} completes funding round`, value: 'Growth funding for new products', excerpt: '', sentiment: null, severity: null, senior: false, due: null, owner: '', observed_on: addDays(t, -400), source: src('web', 'news article') },
+        ];
+        const added = queueProposals(record, items, true);
+        job.status = 'done';
+        job.message = added ? `${added} sample news items sent for approval.` : 'No new sample items.';
+      } else if (job.type === 'actions') {
+        const suggested = ruleActions(record, t, newId);
+        let added = 0;
+        for (const a of suggested) {
+          const id = newId();
+          writeFile(`proposals/${record.account.slug}--${id}.json`, JSON.stringify({
+            id, account: record.account.slug, type: 'action', payload: a, flags: [], advice: 'approve', fingerprint: a.title.toLowerCase(), submitted_at: new Date().toISOString(),
+          }));
+          added += 1;
+        }
+        job.status = 'done';
+        job.message = added ? `${added} suggested actions sent for approval.` : 'No new actions suggested.';
+      } else {
+        job.status = 'done';
+        job.message = 'Excel import and PowerPoint/Word plans need the installed Playbook or a shared worker.';
+      }
+      files[jobPath] = { body: JSON.stringify(job), etag: newId(), author: (user && user.name) || 'demo' };
+      save();
+    };
+    return {
+      demo: true,
+      async start() { return user; },
+      async signIn(role) {
+        user = ROLES[role] || ROLES.superuser;
+        try { sessionStorage.setItem(ROLE_KEY, JSON.stringify(user)); } catch {}
+        return user;
+      },
+      async signOut() {
+        try { sessionStorage.removeItem(ROLE_KEY); } catch {}
+        location.reload();
+      },
+      async list(folder) {
+        const prefix = folder + '/';
+        return Object.entries(files).filter(([p]) => p.startsWith(prefix)).map(([path, v]) => ({ path, etag: v.etag, author: v.author }));
+      },
+      async read(path) {
+        const v = files[path];
+        if (!v) throw new StoreError(explain(404), 404);
+        return { data: JSON.parse(v.body), etag: v.etag, author: v.author };
+      },
+      async write(path, body, etag) {
+        if (!user || user.role === 'Viewer') throw new StoreError(explain(403), 403);
+        if (path.startsWith('approved/') && user.role !== 'SuperUser') throw new StoreError(explain(403), 403);
+        writeFile(path, body, etag);
+        if (path.startsWith('requests/')) runDemoJob(path, JSON.parse(body));
+      },
+      async remove(path) {
+        if (!user || user.role !== 'SuperUser') throw new StoreError(explain(403), 403);
+        delete files[path];
+        save();
+      },
+      async open() { toast('Downloads are only available when running the installed Playbook.'); },
+    };
+  }
 
   function demoStore() {
     const call = async (url, options) => {
@@ -116,20 +468,25 @@
     const GRAPH = 'https://graph.microsoft.com/v1.0';
     const scopes = ['User.Read', 'Sites.Selected'];
     let app, base;
-    const token = async () => {
-      try { return (await app.acquireTokenSilent({ scopes, account: app.getActiveAccount() })).accessToken; }
+    const tokenFor = async (wanted) => {
+      try { return (await app.acquireTokenSilent({ scopes: wanted, account: app.getActiveAccount() })).accessToken; }
       catch (e) {
-        if (e instanceof msal.InteractionRequiredAuthError) { await app.acquireTokenRedirect({ scopes }); return new Promise(() => {}); }
+        if (e instanceof msal.InteractionRequiredAuthError) {
+          if (wanted === scopes) { await app.acquireTokenRedirect({ scopes: wanted }); return new Promise(() => {}); }
+          return (await app.acquireTokenPopup({ scopes: wanted, account: app.getActiveAccount() })).accessToken;
+        }
         throw e;
       }
     };
-    const call = async (path, options = {}) => {
+    const token = () => tokenFor(scopes);
+    const callWith = async (wanted, path, options = {}) => {
       const response = await fetch(path.startsWith(GRAPH) ? path : GRAPH + path, {
-        ...options, headers: { ...options.headers, Authorization: 'Bearer ' + (await token()) },
+        ...options, headers: { ...options.headers, Authorization: 'Bearer ' + (await tokenFor(wanted)) },
       });
       if (!response.ok) throw new StoreError(explain(response.status), response.status);
       return response;
     };
+    const call = (path, options = {}) => callWith(scopes, path, options);
     const json = async (path) => (await call(path)).json();
     const all = async (path) => {
       const rows = [];
@@ -183,6 +540,19 @@
       write: (path, body, etag) => call(`${base}${path}:/content${etag ? '' : '?@microsoft.graph.conflictBehavior=fail'}`, { method: 'PUT', headers: etag ? { 'If-Match': etag } : {}, body }),
       remove: (path) => call(base + path, { method: 'DELETE' }),
       open: async (path) => { const url = (await json(base + path)).webUrl; if (url.startsWith('https://')) location.href = url; },
+      async pullOffice365(account) {
+        const o365Scopes = ['Mail.Read', 'Chat.Read', 'Calendars.Read'];
+        const graphAll = async (path, limit, headers = {}) => {
+          const rows = [];
+          for (let next = path; next && rows.length < limit;) {
+            const page = await (await callWith(o365Scopes, next, { headers })).json();
+            rows.push(...(page.value || []));
+            next = page['@odata.nextLink'];
+          }
+          return rows.slice(0, limit);
+        };
+        return pullOffice365Graph(account, graphAll, today(), 90, newId);
+      },
     };
   }
 
@@ -265,6 +635,31 @@
     await store.write(`requests/${id}.json`, JSON.stringify({ id, account: slug, type, upload, status: 'queued', message: '', result: '', submitted_at: new Date().toISOString(), started_at: '' }));
     toast(`${JOBS[type]} started`);
     watching = true;
+    await refresh();
+  }
+
+  async function pullOffice365InBrowser(record) {
+    toast('Reading your Outlook, Teams chats and calendar...');
+    const { facts, notes } = await store.pullOffice365(record.account);
+    const slug = record.account.slug;
+    const known = new Set(record.facts.map(factKey));
+    for (const p of pendingFor(slug)) {
+      if (p.type === 'fact') known.add(factKey(p.payload));
+    }
+    let added = 0;
+    for (const f of facts) {
+      const fp = factKey(f);
+      if (known.has(fp)) continue;
+      known.add(fp);
+      const flags = checkFact(f, record.account, record, today(), true);
+      const id = newId();
+      await store.write(`proposals/${slug}--${id}.json`, JSON.stringify({
+        id, account: slug, type: 'fact', payload: f, flags, advice: advise(flags), fingerprint: fp, submitted_at: new Date().toISOString(),
+      }));
+      added += 1;
+    }
+    const extra = notes.length ? ` (${notes.join('; ')})` : '';
+    toast(added ? `Office 365: ${added} items sent for approval.${extra}` : `Office 365: no new items found.${extra}`);
     await refresh();
   }
 
@@ -400,7 +795,7 @@
             await propose(slug, 'playbook', structuredClone(D));
           }))),
       canEdit() && card('Update this account', muted('New information waits for a super-user before it appears here.'),
-        el('div', { className: 'ci-row' }, button('Research the company', () => ask('research', slug), ''), button('Update from my Office 365', () => ask('office365', slug)),
+        el('div', { className: 'ci-row' }, button('Research the company', () => ask('research', slug), ''), button('Update from my Office 365', () => (store.pullOffice365 ? pullOffice365InBrowser(r) : ask('office365', slug))),
           button('Update from Clari', () => ask('clari', slug)), button('Import Excel report', () => picker.click()), picker, button('Suggest actions', () => ask('actions', slug)))),
       canEdit() && card('Account plan', muted('Uses approved information only.'), el('div', { className: 'ci-row' },
         button('Create PowerPoint', () => ask('plan_pptx', slug)), button('Create Word document', () => ask('plan_docx', slug)))),
@@ -506,7 +901,7 @@
       const response = await fetch('connected/config.json', { cache: 'no-store' });
       if (!response.ok) throw Error('The site settings are missing.');
       const config = await response.json();
-      store = config.mode === 'demo' ? demoStore() : sharePointStore(config);
+      store = config.mode === 'browser-demo' ? browserDemoStore() : config.mode === 'demo' ? demoStore() : sharePointStore(config);
       const user = await store.start();
       if (user) enter(user); else login();
     } catch (e) { login(e.message || 'Sign-in could not start. Reload to try again.'); }

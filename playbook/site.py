@@ -46,11 +46,18 @@ def sharepoint_config(settings: Settings) -> dict[str, str]:
     }
 
 
-def build_site(out: Path, settings: Settings) -> None:
-    config = sharepoint_config(settings)
+def _write_assets(out: Path, config: dict[str, str]) -> None:
     (out / "connected" / "vendor").mkdir(parents=True, exist_ok=True)
     (out / "index.html").write_text(playbook_page(), "utf-8", newline="")
     for name in ASSETS:
         shutil.copyfile(WEB / name, out / "connected" / name)
     (out / "connected" / "config.json").write_text(json.dumps(config), "utf-8")
     (out / ".nojekyll").touch()
+
+
+def build_site(out: Path, settings: Settings) -> None:
+    _write_assets(out, sharepoint_config(settings))
+
+
+def build_browser_demo(out: Path) -> None:
+    _write_assets(out, {"mode": "browser-demo"})

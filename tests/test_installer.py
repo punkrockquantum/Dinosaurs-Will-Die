@@ -59,5 +59,8 @@ def test_double_click_installers(site, system, suffix):
 def test_page_needs_no_terminal(site):
     page = (site / "index.html").read_text("utf-8")
     assert "curl" not in page
+    assert 'href="demo/"' in page
+    assert (site / "demo" / "index.html").is_file()
+    assert '"browser-demo"' in (site / "demo" / "connected" / "config.json").read_text("utf-8")
     for name in re.findall(r'href="([^":]+)" download', page):
         assert (site / name).is_file()

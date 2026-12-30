@@ -7,9 +7,9 @@ Entra ID and SharePoint.
 
 | Piece | Where it runs | What it holds |
 | --- | --- | --- |
-| Dashboard page | GitHub Pages, or any internal web server | No account data and no secrets |
+| Dashboard page | GitHub Pages, or any internal web server | No account data and no secrets; reads Outlook, Teams chats and calendar directly in the browser |
 | Account data | A SharePoint document library | Approved facts, pending updates, plans |
-| Worker | Each user's work computer | Reads that user's mail and chats, keeps nothing |
+| Worker (optional) | One shared computer or a user's computer | Needed only for AI extraction, web research, Clari, Excel and PowerPoint/Word plans |
 
 The page signs people in with Microsoft and reads SharePoint directly as that person. SharePoint
 permissions, not the page, decide who can see or change data.
@@ -33,7 +33,8 @@ your network instead; nothing else changes.
    | --- | --- |
    | `User.Read` | Signing in |
    | `Sites.Selected` | The one SharePoint site |
-   | `Mail.Read`, `Chat.Read`, `Calendars.Read`, `Files.Read` | The worker, on request, for the signed-in user |
+   | `Mail.Read`, `Chat.Read`, `Calendars.Read` | Direct in-browser Outlook, Teams and calendar pulls for the signed-in user |
+   | `Files.Read` | Optional, only if using the local worker to read OneDrive/SharePoint Excel files |
 
 4. Under **App roles**, create `Contributor` and `SuperUser` for users and groups, and assign them
    in **Enterprise applications**. Everyone else is a viewer. Set **Assignment required** to Yes.
