@@ -1,0 +1,4 @@
+# Keep these byte-exact so the published SHA256 still matches on Windows checkouts.
+index.html -text
+source-archive/** -text
+dist/** -text
