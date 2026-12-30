@@ -1,2 +1,9 @@
 source-archive/index.html
 /build/
+__pycache__/
+.venv/
+.pytest_cache/
+.ruff_cache/
+/site/
+/.playbook-data/
+.env

@@ -1,0 +1,146 @@
+"""Shared data shapes. The browser reads and writes the same JSON."""
+
+from __future__ import annotations
+
+import hashlib
+import re
+import uuid
+from datetime import UTC, date, datetime
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field, field_validator
+
+FactKind = Literal["person", "opportunity", "risk", "interaction", "commitment", "metric", "profile", "news"]
+SourceSystem = Literal["outlook", "teams", "calendar", "excel", "clari", "web", "manual"]
+MAX_EXCERPT = 300
+
+
+def new_id() -> str:
+    return uuid.uuid4().hex[:16]
+
+
+def now_iso() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+def slugify(name: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:60].strip("-")
+    if not slug:
+        raise ValueError("The account name needs at least one letter or number")
+    return slug
+
+
+class Source(BaseModel):
+    system: SourceSystem
+    label: str = Field(max_length=300)
+    url: str = ""
+
+    @field_validator("url")
+    @classmethod
+    def _web_links_only(cls, value: str) -> str:
+        return value if value.startswith("https://") else ""
+
+
+class Fact(BaseModel):
+    """One needed piece of information, never a whole message."""
+
+    id: str = Field(default_factory=new_id)
+    kind: FactKind
+    key: str = Field(max_length=120)
+    title: str = Field(max_length=200)
+    value: str = Field(default="", max_length=500)
+    observed_on: date | None = None
+    excerpt: str = ""
+    source: Source
+    sentiment: float | None = Field(default=None, ge=-1, le=1)
+    severity: Literal["High", "Medium", "Low"] | None = None
+    senior: bool = False
+    due: date | None = None
+    owner: str = Field(default="", max_length=120)
+
+    @field_validator("excerpt")
+    @classmethod
+    def _short_excerpt(cls, value: str) -> str:
+        text = " ".join(value.split())
+        return text if len(text) <= MAX_EXCERPT else text[: MAX_EXCERPT - 3] + "..."
+
+    @field_validator("key")
+    @classmethod
+    def _normal_key(cls, value: str) -> str:
+        return " ".join(value.lower().split())
+
+    def fingerprint(self) -> str:
+        raw = "|".join([self.kind, self.key, self.value.strip().lower(), self.source.url or self.source.label])
+        return hashlib.sha256(raw.encode()).hexdigest()[:24]
+
+
+class Action(BaseModel):
+    id: str = Field(default_factory=new_id)
+    title: str = Field(max_length=200)
+    why: str = Field(max_length=600)
+    priority: Literal["High", "Medium", "Low"] = "Medium"
+    owner: str = ""
+    due: date | None = None
+    status: Literal["Not Started", "In Progress", "Done"] = "Not Started"
+    outcome: str = ""
+    evidence: list[str] = Field(default_factory=list)
+    baseline_score: int | None = None
+    result_score: int | None = None
+    done_on: date | None = None
+
+
+class Flag(BaseModel):
+    code: str
+    level: Literal["info", "warn", "block"]
+    message: str
+
+
+class Proposal(BaseModel):
+    id: str = Field(default_factory=new_id)
+    account: str
+    type: Literal["fact", "action", "action_update", "playbook"]
+    payload: dict[str, Any]
+    flags: list[Flag] = Field(default_factory=list)
+    advice: Literal["approve", "review", "reject"] = "review"
+    fingerprint: str = ""
+    submitted_at: str = Field(default_factory=now_iso)
+
+
+class AccountInfo(BaseModel):
+    slug: str
+    name: str
+    aliases: list[str] = Field(default_factory=list)
+    domains: list[str] = Field(default_factory=list)
+    clari_opportunities: list[str] = Field(default_factory=list)
+
+    def mentioned_in(self, text: str) -> bool:
+        """Whole-word match, so an account called 'Arc' does not match 'March'."""
+        for name in [self.name, *self.aliases, *self.domains]:
+            if name.strip() and re.search(rf"(?<!\w){re.escape(name.strip())}(?!\w)", text, re.IGNORECASE):
+                return True
+        return False
+
+
+class Record(BaseModel):
+    """Everything super-users have approved for one account."""
+
+    account: AccountInfo
+    facts: list[Fact] = Field(default_factory=list)
+    actions: list[Action] = Field(default_factory=list)
+    playbook: dict[str, Any] | None = None
+    history: list[dict[str, Any]] = Field(default_factory=list)
+    audit: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class Request(BaseModel):
+    """A job the browser asks the worker to run."""
+
+    id: str = Field(default_factory=new_id)
+    account: str
+    type: Literal["office365", "clari", "excel", "research", "actions", "plan_pptx", "plan_docx"]
+    upload: str = ""
+    status: Literal["queued", "running", "done", "failed"] = "queued"
+    message: str = ""
+    result: str = ""
+    submitted_at: str = Field(default_factory=now_iso)
+    started_at: str = ""
