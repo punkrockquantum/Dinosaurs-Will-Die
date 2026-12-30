@@ -69,6 +69,14 @@ shortcut.
     that record a check, an approval or a customer's acceptance are never filled in for you.
   - **Before the first pull,** IT must approve the page once
     ([setup guide](docs/SETUP.md#one-click-copilot)). The page gives you the request to send them.
+- **Claude Enterprise CLI (`playbook pull`):** pulls the same four curated Playbook questions directly
+  through your signed-in `claude` CLI and its connected MCP tools, without needing Microsoft/Copilot
+  approval. Results are queued for **Approvals** in the dashboard (run `playbook helper` to load them
+  into the browser, or pass `--out -` for JSON):
+  ```bash
+  playbook pull --list-servers
+  playbook pull "Acme Labs" --server "claude.ai Microsoft 365"
+  ```
 - **Connections** is where you connect sources:
 
   | Source | What you need |

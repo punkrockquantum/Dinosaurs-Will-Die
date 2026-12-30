@@ -98,6 +98,30 @@ class Finding(BaseModel):
         return {k: v for k, v in value.items() if v is not None and v != ""} if isinstance(value, dict) else value
 
 
+FieldSection = Literal[
+    "opportunity", "discovery", "commercial", "site", "requirement", "person", "task", "decision", "milestone"
+]
+
+
+class FieldFinding(BaseModel):
+    """What an AI assistant sends in for the Playbook form: one record's field values and where they came from."""
+
+    account: str = Field(min_length=1, max_length=200, description="The customer's name")
+    section: FieldSection
+    record: str = Field(default="", max_length=200)
+    fields: dict[str, Any] = Field(min_length=1)
+    date: DateOrNone = Field(default=None, description="YYYY-MM-DD of the source")
+    source: str = Field(default="", max_length=250, description="Title of the email, chat, meeting or file")
+    url: str = Field(default="", max_length=2000, description="https link to the source")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _blanks_are_missing(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        return {k: v for k, v in value.items() if k == "record" or (v is not None and v != "")}
+
+
 class Action(BaseModel):
     id: str = Field(default_factory=new_id)
     title: str = Field(max_length=200)

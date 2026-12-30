@@ -1,4 +1,4 @@
-"""Command line: demo, helper, mcp, prompt, add, worker, build-site, check-model."""
+"""Command line: demo, pull, helper, mcp, prompt, add, worker, build-site, check-model."""
 
 from __future__ import annotations
 
@@ -106,6 +106,68 @@ def _prompt(args: argparse.Namespace, settings: Settings) -> None:
     sys.stdout.write(context_prompt(args.account or Inbox(args.data).accounts()) + "\n")
 
 
+def _pull(args: argparse.Namespace, settings: Settings) -> None:
+    import json
+
+    from .helper import MAX_ITEMS, Inbox
+    from .llm import ClaudeCLI, ModelError
+    from .pull import pull_with_claude
+
+    cli = ClaudeCLI(args.model or settings.model)
+    try:
+        available = cli.servers()
+    except ModelError as error:
+        raise SystemExit(str(error)) from error
+
+    if args.list_servers:
+        if not available:
+            log.info("No MCP servers or connectors are configured in Claude. Run `claude mcp list` to check.")
+            return
+        for name in available:
+            sys.stdout.write(name + "\n")
+        return
+
+    if args.all_servers:
+        servers = available
+    else:
+        servers = args.server
+
+    if not servers:
+        if not available:
+            raise SystemExit("No MCP servers or connectors found in Claude. Connect your tools in Claude first.")
+        listed = "\n".join(f"  --server {json.dumps(name)}" for name in available)
+        raise SystemExit(
+            "Choose which Claude connection(s) to search with --server (or pass --all-servers):\n" + listed
+        )
+
+    inbox = Inbox(args.data)
+    accounts = args.account or inbox.accounts()
+    items, errors = pull_with_claude(cli, accounts, servers, step_keys=args.step or None, on_progress=log.info)
+
+    for error in errors:
+        log.warning("Skipped %s", error)
+
+    if args.out:
+        payload = json.dumps(items, ensure_ascii=False, indent=2) + "\n"
+        if str(args.out) == "-":
+            sys.stdout.write(payload)
+        else:
+            args.out.write_text(payload, encoding="utf-8")
+
+    if not args.no_send and items:
+        kept = 0
+        for start in range(0, len(items), MAX_ITEMS):
+            batch_kept, problems = inbox.add(args.source, items[start : start + MAX_ITEMS])
+            kept += batch_kept
+            for problem in problems:
+                log.warning("Left out %s", problem)
+        log.info("%s item(s) sent to your Playbook. Run `playbook helper` to load them into Approvals.", kept)
+    elif not items and errors:
+        raise SystemExit("No items were pulled. Check the warnings above and run `claude` to verify you are signed in.")
+    elif not items:
+        log.info("Nothing new was found.")
+
+
 def _add(args: argparse.Namespace, settings: Settings) -> None:
     from .helper import Inbox
     from .llm import ModelError, parse_items
@@ -145,6 +207,20 @@ def main() -> None:
     prompt = commands.add_parser("prompt", help="print the prompt to give an AI assistant")
     prompt.add_argument("account", nargs="*", help="account names; all your accounts if left out")
     prompt.set_defaults(run=_prompt, data=data)
+
+    from .pull import STEP_KEYS
+
+    pull = commands.add_parser("pull", help="pull account context and Playbook fields using Claude Enterprise CLI")
+    pull.add_argument("account", nargs="*", help="account names; uses your Playbook accounts if left out")
+    pull.add_argument("-s", "--server", action="append", default=[], help="Claude MCP server to allow (repeatable)")
+    pull.add_argument("--all-servers", action="store_true", help="allow all MCP servers configured in Claude")
+    pull.add_argument("--list-servers", action="store_true", help="list Claude MCP servers and exit")
+    pull.add_argument("--step", action="append", choices=STEP_KEYS, help="run only specific curated step(s)")
+    pull.add_argument("--model", default="", help="override the Claude model")
+    pull.add_argument("--source", default="Claude Enterprise", help="source label shown under Approvals")
+    pull.add_argument("--out", type=Path, default=None, help="write raw JSON results to a file, or - for stdout")
+    pull.add_argument("--no-send", action="store_true", help="do not send results to the Playbook inbox")
+    pull.set_defaults(run=_pull, data=data)
 
     add = commands.add_parser("add", help="send an assistant's JSON answer to the browser Playbook")
     add.add_argument("file", type=Path, help="a file, or - to read what is piped in")

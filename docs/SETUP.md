@@ -83,12 +83,26 @@ Points for your security review:
   or delete anything, but the permission itself does not enforce that.
 - The page turns off Copilot's web search for these requests, and keeps only links that Copilot cited.
 
-## Playbook Helper
+## Playbook Helper and Claude Enterprise CLI
 
 A web page cannot use a Claude Enterprise sign-in, and some organisations' Claude keys are blocked in
-browsers. The helper is a small program on the user's computer that bridges the two. The installer adds
-a **Playbook Helper** shortcut; `playbook helper` does the same. It opens the browser workspace
-already connected. Use Chrome or Edge, and allow the page to reach apps on your device if asked.
+browsers. You can use Claude Enterprise in two ways:
+
+1. **Directly from the command line (`playbook pull`),** without going through Microsoft/Copilot:
+   ```bash
+   # See which MCP servers/connectors are set up in Claude
+   playbook pull --list-servers
+
+   # Pull all four curated Playbook steps for one or more accounts (or omit names to discover accounts)
+   playbook pull "Acme Labs" --server "claude.ai Microsoft 365"
+   ```
+   Items are queued in your local Playbook inbox and appear under **Approvals** as soon as
+   `playbook helper` is running. Pass `--all-servers` to allow all configured Claude connections,
+   `--step sites` to run a single step, or `--out results.json --no-send` to inspect the JSON only.
+
+2. **From the browser (`playbook helper`),** which is a small local program included in the installer.
+   It opens the browser workspace already connected. Use Chrome or Edge, and allow the page to reach
+   apps on your device if asked.
 
 It uses the first of these it finds:
 

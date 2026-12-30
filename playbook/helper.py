@@ -23,7 +23,7 @@ from .actions import ADVISE
 from .config import Settings
 from .extract import EXTRACT, GATHER, RESEARCH
 from .llm import ClaudeAPI, ClaudeCLI, ModelError, OpenAICompatible, Provider, get_provider
-from .models import Finding, new_id
+from .models import FieldFinding, Finding, new_id
 
 log = logging.getLogger("playbook")
 PORT = 47341
@@ -53,8 +53,9 @@ class Inbox:
             raise ValueError(f"Send at most {MAX_ITEMS} items at a time")
         good, problems = [], []
         for number, item in enumerate(items, start=1):
+            model = FieldFinding if isinstance(item, dict) and "section" in item else Finding
             try:
-                good.append(Finding.model_validate(item).model_dump(mode="json"))
+                good.append(model.model_validate(item).model_dump(mode="json"))
             except ValidationError as error:
                 first = error.errors()[0]
                 problems.append(f"item {number}: {'.'.join(map(str, first['loc'])) or 'item'}: {first['msg']}")
