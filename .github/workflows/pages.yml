@@ -81,7 +81,7 @@ jobs:
       id-token: write
     environment:
       name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
+      url: ${{ steps.deploy.outputs.page_url || steps.retry.outputs.page_url }}
     env:
       PLAYBOOK_TENANT_ID: ${{ vars.PLAYBOOK_TENANT_ID }}
       PLAYBOOK_CLIENT_ID: ${{ vars.PLAYBOOK_CLIENT_ID }}
@@ -101,5 +101,13 @@ jobs:
       - uses: actions/upload-pages-artifact@v5
         with:
           path: site
+      # GitHub can take a moment to list the upload, and publishing fails if it is not there yet.
+      - run: sleep 20
       - id: deploy
+        uses: actions/deploy-pages@v5
+        continue-on-error: true
+      - if: steps.deploy.outcome == 'failure'
+        run: sleep 60
+      - id: retry
+        if: steps.deploy.outcome == 'failure'
         uses: actions/deploy-pages@v5
