@@ -42,6 +42,8 @@
     return { value, coverage, band, parts };
   }
 
+  const sameRecord = (a, b) => a.section === b.section && a.record.trim().toLowerCase() === b.record.trim().toLowerCase();
+
   /** Returns a new record with a super-user's decision applied. The input is not changed. */
   function decide(record, proposal, decision, who, when, reason) {
     const next = structuredClone(record);
@@ -70,12 +72,20 @@
         else { action.done_on = null; action.result_score = null; }
       } else if (proposal.type === 'playbook') {
         next.playbook = p;
+        // Values approved before this Playbook was opened are already in it, or were changed on purpose.
+        next.fields = (next.fields || []).filter((f) => f.approved_at > (p.openedAt || '')).map((f) => (p.openedAt ? f : { ...f, blank_only: true }));
+      } else if (proposal.type === 'fields') {
+        const { marks, ...entered } = p;
+        next.fields = (next.fields || []).map((f) => (sameRecord(f, p) ? { ...f, values: Object.fromEntries(Object.entries(f.values).filter(([k]) => !(k in p.values))) } : f))
+          .filter((f) => Object.keys(f.values).length);
+        next.fields.push({ ...entered, approved_at: when });
       } else if (proposal.type === 'link') {
         next.links = (next.links || []).filter((l) => l.id !== p.id);
         if (!p.removed) next.links.push(p);
       } else throw Error('Unknown kind of update');
       next.history.push({ date: today, score: score(next, today).value, reason: entry.title });
     }
+    if (proposal.type === 'fields') entry.marks = p.marks;
     next.audit.push(entry);
     return next;
   }
@@ -357,21 +367,133 @@
   /** Copilot marks up names and adds footnote numbers, which are not part of the answer. */
   const answerItems = (text) => parseItems(String(text).replace(/<\/?[A-Z][A-Za-z]*>/g, '').replace(/\[\^\d+\^\]/g, ''));
 
+  function sourceOf(raw, system, name, citations) {
+    const title = String(raw.source || '').trim();
+    let url = (String(raw.url || '').match(/https:\/\/[^\s)>\]"]+/) || [''])[0];
+    if (citations) {
+      const same = (c) => c.url === url || (squash(title).length >= 4 && squash(c.name) === squash(title));
+      url = (citations.find(same) || { url: '' }).url;
+    }
+    return { system, label: (title ? `${name}, from ${title}` : name).slice(0, 300), url };
+  }
+
   /** Turns an assistant's answer into facts by account. When the assistant reports its citations
       ([{ name, url }]), only a link found there is kept, so a made-up link never looks like evidence. */
   function contextFacts(items, system, name, citations = null) {
     const facts = [];
     for (const raw of items) {
-      const title = String(raw.source || '').trim();
-      let url = (String(raw.url || '').match(/https:\/\/[^\s)>\]"]+/) || [''])[0];
-      if (citations) {
-        const same = (c) => c.url === url || (squash(title).length >= 4 && squash(c.name) === squash(title));
-        url = (citations.find(same) || { url: '' }).url;
-      }
-      const fact = makeFact(raw, { system, label: (title ? `${name}, from ${title}` : name).slice(0, 300), url }, isoDate(raw.date));
+      const fact = makeFact(raw, sourceOf(raw, system, name, citations), isoDate(raw.date));
       if (fact) facts.push({ account: String(raw.account || '').trim().slice(0, 200), fact: { ...fact, owner: typeof raw.owner === 'string' ? raw.owner.trim().slice(0, 120) : '' } });
     }
     return { facts, dropped: items.length - facts.length };
+  }
+
+  // ---- Filling in the Playbook form (the allowed fields come from fields.py at build time) ----
+
+  const NOTHING = /^(unknown|n\/?a|tbd|tbc|none|null|-+|not (stated|specified|found|mentioned|known|available|provided))\.?$/i;
+  /** The value as the form stores it, or null if the form would not accept it. */
+  function fieldValue(raw, kind) {
+    if (raw === null || raw === undefined || typeof raw === 'object') return null;
+    const text = String(raw).trim();
+    if (!text || NOTHING.test(text)) return null;
+    if (Array.isArray(kind)) return kind.find((k) => k.toLowerCase() === text.toLowerCase()) || null;
+    if (kind === 'number') return /^\d[\d,]*(\.\d+)?$/.test(text) ? String(Number(text.replace(/,/g, ''))) : null;
+    if (kind === 'date') return isoDate(text);
+    if (kind === 'email') return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(text) ? text.slice(0, 200) : null;
+    return text.slice(0, 1000);
+  }
+
+  /** Turns an assistant's answer into Playbook values, one entry for each record. Anything the form does not have is dropped. */
+  function contextFields(items, schema, system, name, citations = null) {
+    const fields = [];
+    let dropped = 0;
+    for (const raw of items) {
+      const section = Object.hasOwn(schema, raw.section) && schema[raw.section];
+      const given = String(raw.record || '').trim().slice(0, 200);
+      const record = !section ? '' : Array.isArray(section.record) ? section.record.find((r) => r.toLowerCase() === given.toLowerCase()) : section.record ? given : '';
+      const values = {};
+      if (section && (record || !section.record)) {
+        for (const [key, [, kind]] of Object.entries(section.fields)) {
+          const value = fieldValue((raw.fields || {})[key], kind);
+          if (value !== null) values[key] = value;
+        }
+      }
+      if (!Object.keys(values).length) { dropped += 1; continue; }
+      fields.push({ account: String(raw.account || '').trim().slice(0, 200), entry: {
+        title: record ? `${section.title}: ${record}` : section.title, section: raw.section, record, values, observed_on: isoDate(raw.date), source: sourceOf(raw, system, name, citations),
+      } });
+    }
+    return { fields, dropped };
+  }
+
+  const LISTS = { requirement: ['requirements', 'name'], commercial: ['commercial', 'name'], milestone: ['milestones', 'name'], site: ['sites', 'code'], person: ['people', 'name'], task: ['tasks', 'title'], decision: ['decisions', 'title'] };
+  /** The row of a Playbook that an entry is about, or undefined. */
+  function findRow(playbook, { section, record, values = {} }) {
+    if (section === 'opportunity') return playbook.op;
+    if (section === 'discovery') return playbook.intake;
+    const [list, key] = LISTS[section], same = (x, y) => fold(x).trim().toLowerCase() === fold(y).trim().toLowerCase();
+    const rows = playbook[list] || [], exact = rows.find((r) => same(r[key], record));
+    if (exact || section !== 'site') return exact;
+    // A site may be known by its code in one place and its city in another. Two sites in one city stay apart.
+    const near = rows.filter((r) => (r.city && (same(r.city, record) || (same(record, values.city) && same(r.city, values.city)))) || (r.name && same(r.name, record)));
+    return near.length === 1 ? near[0] : undefined;
+  }
+
+  /** What the account has now for one value: the approved entry, or else the shared Playbook. */
+  function currentValue(record, entry, key) {
+    const approved = (record.fields || []).find((f) => sameRecord(f, entry) && key in f.values);
+    if (approved) return { value: approved.values[key], observed_on: approved.observed_on };
+    const row = record.playbook && findRow(record.playbook, entry);
+    return row && row[key] !== undefined && row[key] !== '' ? { value: String(row[key]), observed_on: null } : null;
+  }
+
+  // An assistant words text differently each time, so a value already decided on is recognised by its place and date.
+  const fieldMark = (entry, key) => [entry.section, entry.record.trim().toLowerCase(), key, entry.observed_on || ''].join('|');
+
+  /** Leaves only what is new. `known` holds the marks already waiting or decided. Returns null if nothing is left. */
+  function newValues(record, entry, known) {
+    const values = Object.fromEntries(Object.entries(entry.values).filter(([key, value]) => {
+      const now = currentValue(record, entry, key);
+      const older = now && now.observed_on && (!entry.observed_on || entry.observed_on < now.observed_on);
+      return !known.has(fieldMark(entry, key)) && !older && !(now && now.value.toLowerCase() === value.toLowerCase());
+    }));
+    return Object.keys(values).length ? { ...entry, values, marks: Object.keys(values).map((k) => fieldMark(entry, k)) } : null;
+  }
+
+  function checkFields(entry, record, schema, todayStr) {
+    const flags = [];
+    const add = (code, level, message) => flags.push({ code, level, message });
+    if (!entry.observed_on) add('no_date', 'warn', 'The source gives no date, so its age is unknown.');
+    else if (entry.observed_on > todayStr) add('future_date', 'block', `Dated in the future (${entry.observed_on}).`);
+    else if (days(entry.observed_on, todayStr) > 365) add('stale', 'warn', `${days(entry.observed_on, todayStr)} days old.`);
+    for (const key of Object.keys(entry.values)) {
+      const now = currentValue(record, entry, key);
+      if (now) add('replaces', 'info', `${schema[entry.section].fields[key][0]}: replaces “${now.value.slice(0, 120)}”.`);
+    }
+    if (entry.source.url) add('assistant_source', 'info', 'Found by an AI assistant. Open the link before approving.');
+    else add('assistant_source', 'warn', 'Found by an AI assistant, which gave no link to check.');
+    return flags;
+  }
+
+  /** Writes approved entries into a Playbook. `blank` makes an empty row for the lists people can add to. */
+  function applyFields(playbook, entries, blank, onlyBlank = false) {
+    let filled = 0;
+    for (const entry of entries) {
+      let row = findRow(playbook, entry);
+      if (!row && blank[entry.section]) {
+        const [list, key] = LISTS[entry.section];
+        row = { ...blank[entry.section](), [key]: entry.record };
+        playbook[list].push(row);
+      }
+      if (!row) continue;
+      for (const [key, value] of Object.entries(entry.values)) {
+        if ((onlyBlank || entry.blank_only) && row[key]) continue;
+        row[key] = value;
+        filled += 1;
+      }
+      if (entry.section === 'site' && row.region) playbook.op.regions = [...new Set([...(playbook.op.regions || []), row.region])];
+    }
+    return filled;
   }
 
   function actionsFromModel(items, record, todayStr) {
@@ -531,7 +653,7 @@
 
   const api = {
     score, decide, mentionedIn, factsByKeyword, checkFact, advise, ruleActions, pullOffice365Graph, factMark,
-    actionMark, contextMark, contextPrompt, contextFacts, answerItems, factsFromMessages, factsFromResearch, actionsFromModel, parseItems, clariFacts, sheetFacts,
+    actionMark, contextMark, contextPrompt, contextFacts, contextFields, newValues, checkFields, applyFields, answerItems, factsFromMessages, factsFromResearch, actionsFromModel, parseItems, clariFacts, sheetFacts,
     parseCsv, opportunities, findLinks, linkWarning, placesOf, newId, addDays, isoDate, days, PARTS, FRESH_DAYS,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else window.PlaybookLogic = api;

@@ -34,22 +34,53 @@ follow step 2 below as well, add `Sites.Selected`, and enter the site address un
 
 ### One-click Copilot
 
-**Pull from Copilot** works without this section by opening Copilot with the prompt filled in. To let
-the page ask Copilot directly:
+**Pull from Copilot** asks Copilot from inside the dashboard and brings the answers back. Microsoft
+allows this only after an administrator approves the page once. Without approval, the only other way
+to use Copilot is to copy and paste, which the page offers as a fallback.
 
-1. Add these delegated Microsoft Graph permissions to the same app registration, and grant
-   administrator consent. Microsoft's Copilot Chat API refuses requests unless all seven are present:
-   `Sites.Read.All`, `Mail.Read`, `People.Read.All`, `OnlineMeetingTranscript.Read.All`, `Chat.Read`,
-   `ChannelMessage.Read.All`, `ExternalItem.Read.All`.
-2. Give each user a Microsoft 365 Copilot licence.
-3. Each user clicks **Turn on one-click access** under **Connections**.
+1. Register a single-tenant app in Entra ID, or reuse the one above, with the workspace page as a
+   **Single-page application** redirect address. No client secret is needed. **Copy the request for IT**
+   on the Copilot card gives the exact address and wording.
+2. Approve **one** of these routes:
+
+   | | Work IQ (recommended) | Copilot Chat API |
+   |---|---|---|
+   | Status at Microsoft | Supported for production | Beta, not supported for production |
+   | Delegated permissions, with admin consent | `WorkIQAgent.Ask` on the Work IQ API | On Microsoft Graph, all of `Sites.Read.All`, `Mail.Read`, `People.Read.All`, `OnlineMeetingTranscript.Read.All`, `Chat.Read`, `ChannelMessage.Read.All`, `ExternalItem.Read.All` |
+   | Cost | By use, in Copilot Credits | A Microsoft 365 Copilot licence for each user |
+
+   For Work IQ, a Global Administrator must also
+   [turn it on for the tenant](https://learn.microsoft.com/microsoft-365/copilot/extensibility/work-iq/enable-work-iq)
+   and set up billing in the Microsoft 365 admin center, under **Copilot > Cost Management**.
+3. Give the page the two IDs, in either of these ways:
+   - **Once for everyone:** set the GitHub repository variables `PLAYBOOK_TENANT_ID`,
+     `PLAYBOOK_CLIENT_ID` and `PLAYBOOK_COPILOT` (`workiq` or `graph`), then run the **Publish site**
+     workflow. The IDs become public on the site. They are not secrets.
+   - **Each user:** click **Pull from Copilot**, enter the IDs, and click **Connect and pull**.
+
+The first pull asks the user to sign in to Microsoft, then carries on by itself.
+
+**What it asks.** Four questions for each account, so ten accounts means at least forty Copilot requests:
+
+1. The relationship: people, risks, commitments and opportunities.
+2. The opportunity, customer discovery and commercial assumptions.
+3. The sites and technical requirements.
+4. The team, actions, decisions and milestones.
+
+The questions and the fields they may fill are in `playbook/fields.py`.
+
+**What happens to the answers.** Each one waits under **Approvals**. Approved values fill the Playbook
+form when you open the account there. If the account is already open, they fill only blank fields.
+Values the form would not accept are dropped. Copilot never fills in a status that records a check, an
+approval or a customer's acceptance; a person must set those.
 
 Points for your security review:
 
-- These permissions are broad. They are delegated and read-only, so Copilot sees only what that person
-  can already open, but the page's sign-in token carries the same reach.
-- The API is under Microsoft's `/beta` address. Microsoft can change it and does not support it for
-  production use. If Microsoft refuses a request, the page falls back to opening Copilot.
+- Both routes act as the signed-in user, so Copilot sees only what that person can already open. The
+  page's sign-in token has the same reach.
+- The Copilot Chat API permissions are read-only. Microsoft describes the Work IQ permission as covering
+  both reading and writing. The page only asks questions, and each one tells Copilot not to send, change
+  or delete anything, but the permission itself does not enforce that.
 - The page turns off Copilot's web search for these requests, and keeps only links that Copilot cited.
 
 ## Playbook Helper

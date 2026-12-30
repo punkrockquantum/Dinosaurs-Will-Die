@@ -7,8 +7,10 @@
   const today = () => new Date().toISOString().slice(0, 10);
   const MAIL = ['Mail.Read', 'Chat.Read', 'Calendars.Read'];
   const PROFILE = ['User.Read'];
-  // Microsoft requires every one of these before it lets an app ask Copilot anything.
-  const COPILOT = ['Sites.Read.All', 'Mail.Read', 'People.Read.All', 'OnlineMeetingTranscript.Read.All', 'Chat.Read', 'ChannelMessage.Read.All', 'ExternalItem.Read.All'];
+  // The two ways Microsoft lets an app ask Copilot. IT chooses one; the page sends the same question to either.
+  const WORK_IQ = { name: 'Work IQ', base: 'https://workiq.svc.cloud.microsoft/rest/conversations', scopes: ['api://workiq.svc.cloud.microsoft/WorkIQAgent.Ask'], refused: 'Microsoft refused. IT needs to turn on Work IQ, approve this page for it, and include you in the Copilot Credits plan.' };
+  const CHAT_API = { name: 'Copilot Chat API', base: 'https://graph.microsoft.com/beta/copilot/conversations', refused: 'Microsoft refused. IT needs to approve all seven permissions, and you need a Microsoft 365 Copilot licence.', scopes: ['Sites.Read.All', 'Mail.Read', 'People.Read.All', 'OnlineMeetingTranscript.Read.All', 'Chat.Read', 'ChannelMessage.Read.All', 'ExternalItem.Read.All'] };
+  const COPILOT = { workiq: WORK_IQ, graph: CHAT_API };
 
   class StoreError extends Error { constructor(message, status) { super(message); this.status = status; } }
   const explain = (status) => ({
@@ -92,7 +94,7 @@
       }
     };
     const call = async (scopes, path, options = {}, retry = true) => {
-      const response = await fetch(path.startsWith('https://graph.microsoft.com/') ? path : GRAPH + path, {
+      const response = await fetch(/^https:\/\/(graph\.microsoft\.com|workiq\.svc\.cloud\.microsoft)\//.test(path) ? path : GRAPH + path, {
         ...options, headers: { ...options.headers, Authorization: 'Bearer ' + (await token(scopes)) },
       });
       const wait = Number(response.headers.get('Retry-After')) || 5;
@@ -213,32 +215,37 @@
 
   // ---- Copilot ----
 
-  /** Asks Microsoft 365 Copilot directly. Needs a Copilot licence and the COPILOT permissions. */
-  function copilot(ms, rules) {
+  /** Asks Microsoft 365 Copilot from this page. `route` is one of COPILOT. */
+  function copilot(ms, route) {
     const post = async (path, body) => {
       try {
-        return await (await ms.call(COPILOT, 'https://graph.microsoft.com/beta/copilot/conversations' + path, {
+        return await (await ms.call(route.scopes, route.base + path, {
           method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
         })).json();
       } catch (e) {
-        if (e.status === 403) throw new StoreError('Microsoft refused. Direct access needs a Microsoft 365 Copilot licence and approval from IT.', 403);
+        if (e.status === 402 || e.status === 403) throw new StoreError(route.refused, 403);
+        if (e instanceof TypeError) throw Error('Copilot could not be reached. Check your connection and try again.');
         if (e.status === 502 || e.status === 504) throw new StoreError('Copilot took too long to answer.', e.status);
         throw e;
       }
     };
     return {
-      name: 'Copilot', system: 'copilot',
-      async gather(names, known) {
+      name: 'Copilot', system: 'copilot', together: true,
+      async gather(prompt, names, known) {
         const { id } = await post('', {});
-        const say = async (text) => (await post(`/${encodeURIComponent(id)}/chat`, {
+        const say = async (text) => {
+          const reply = await post(`/${encodeURIComponent(id)}/chat`, {
           message: { text }, locationHint: { timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC' }, contextualResources: { webContext: { isWebEnabled: false } },
-        })).messages.at(-1);
+          });
+          if (reply.state === 'disengagedForRai') throw new StoreError('Copilot declined to answer.', 422);
+          return reply.messages.at(-1);
+        };
         const cited = [];
         const read = (reply) => {
           cited.push(...(reply.attributions || []).filter((a) => /^https:\/\//.test(a.seeMoreWebUrl || '')).map((a) => ({ name: a.providerDisplayName, url: a.seeMoreWebUrl })));
           return answerItems(reply.text);
         };
-        const first = await say(contextPrompt(rules.context, names, known));
+        const first = await say(contextPrompt(prompt, names, known));
         let items;
         try { items = read(first); } catch {
           try { items = read(await say('Send that again as only a complete JSON array, with at most 20 objects and no other text.')); } catch (e) {
@@ -281,7 +288,7 @@
     return response;
   };
   /** `servers` are remote MCP servers: [{ name, url, token, tools }]. Only the named tools can be used. */
-  const withServers = (model, rules, context) => ({ name: model.name, gather: async (names, known, servers) => ({ items: (await model.answer('gather', contextPrompt(rules.context, names, known), servers)).items }), test: model.test, remote: true, ...assistant(model.answer), ...context });
+  const withServers = (model, context) => ({ name: model.name, gather: async (prompt, names, known, servers) => ({ items: (await model.answer('gather', contextPrompt(prompt, names, known), servers)).items }), test: model.test, remote: true, ...assistant(model.answer), ...context });
 
   function claude(key, rules) {
     const headers = { 'x-api-key': key, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' };
@@ -314,7 +321,7 @@
       }
       throw Error('The search did not finish.');
     };
-    return withServers({ name: 'Claude', answer, test: async () => { await verify(await fetch('https://api.anthropic.com/v1/models?limit=1', { headers })); } }, rules);
+    return withServers({ name: 'Claude', answer, test: async () => { await verify(await fetch('https://api.anthropic.com/v1/models?limit=1', { headers })); } });
   }
 
   function openai(key, model, rules) {
@@ -332,12 +339,12 @@
       const seen = (reply.output || []).filter((o) => o.type === 'web_search_call').flatMap((o) => (o.action && o.action.sources) || []);
       return { items: parseItems(parts.map((p) => p.text || '').join('')), urls: [...cited, ...seen].map((x) => x.url) };
     };
-    return withServers({ name: 'OpenAI', answer, test: async () => { await check('OpenAI', await fetch('https://api.openai.com/v1/models/' + encodeURIComponent(model), { headers })); } }, rules);
+    return withServers({ name: 'OpenAI', answer, test: async () => { await check('OpenAI', await fetch('https://api.openai.com/v1/models/' + encodeURIComponent(model), { headers })); } });
   }
 
   // ---- The Playbook helper on this computer (playbook/helper.py) ----
 
-  function helper(token, rules) {
+  function helper(token) {
     const call = async (path, method = 'GET', body = undefined) => {
       let response;
       try {
@@ -351,7 +358,7 @@
     return {
       status: () => call('status'), servers: () => call('servers'), accounts: (names) => call('accounts', 'PUT', names),
       inbox: () => call('inbox'), done: (id) => call('inbox/' + id, 'DELETE'),
-      model: (name) => withServers({ name, answer }, rules, { remote: false }),
+      model: (name) => withServers({ name, answer }, { remote: false }),
     };
   }
 
@@ -365,7 +372,7 @@
       records: fresh(data.records),
       office365: { pull: async ({ name }) => ({ messages: fresh(data.messages, name), facts: [], notes: ['Sample messages; no real mailbox was read'] }) },
       clari: { pull: async ({ name }) => ({ facts: pulled(data.clari, name), notes: ['Sample opportunity; Clari was not contacted'] }) },
-      copilot: { name: 'Copilot', system: 'copilot', gather: async (names) => ({ items: names.flatMap((name) => fresh(data.copilot, name)) }) },
+      copilot: { name: 'Copilot', system: 'copilot', together: true, gather: async (prompt, [name]) => ({ items: name && prompt.includes('Sections and their fields') ? fresh(data.copilot, name).filter((x) => x.section && prompt.includes(`\n${x.section} (record`)) : name ? fresh(data.copilot, name).filter((x) => x.kind) : [] }) },
       research: { research: async ({ name }) => ({ facts: pulled(data.research, name), notes: ['Sample findings; no search was made'] }) },
     };
   }

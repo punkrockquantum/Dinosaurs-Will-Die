@@ -16,6 +16,8 @@ class Settings:
     client_id: str = field(default_factory=lambda: _env("PLAYBOOK_CLIENT_ID"))
     site_host: str = field(default_factory=lambda: _env("PLAYBOOK_SITE_HOST"))
     site_path: str = field(default_factory=lambda: _env("PLAYBOOK_SITE_PATH"))
+    # How IT approved Copilot: "workiq" (Work IQ) or "graph" (the Copilot Chat API, in beta).
+    copilot: str = field(default_factory=lambda: _env("PLAYBOOK_COPILOT", "workiq"))
     library: str = field(default_factory=lambda: _env("PLAYBOOK_LIBRARY", "Playbook"))
     provider: str = field(default_factory=lambda: _env("PLAYBOOK_PROVIDER", "none"))
     model: str = field(default_factory=lambda: _env("PLAYBOOK_MODEL"))

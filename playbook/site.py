@@ -13,6 +13,7 @@ from .config import Settings
 from .connectors.excel import COLUMNS, SENIOR, TYPES
 from .demo import browser_sample
 from .extract import CONTEXT, EXTRACT, GATHER, RESEARCH
+from .fields import STEPS, field_rules
 from .helper import PORT as HELPER_PORT
 from .llm import DEFAULT_CLAUDE
 
@@ -69,13 +70,19 @@ def build_site(out: Path, settings: Settings) -> None:
     _write_assets(out, sharepoint_config(settings))
 
 
-def build_browser_workspace(out: Path) -> None:
+def build_browser_workspace(out: Path, settings: Settings | None = None) -> None:
     """The version that needs no install or setup: sample data, or a workspace the visitor connects themselves."""
     rules = {
         "columns": COLUMNS, "types": TYPES, "senior": SENIOR.pattern,
         "extract": EXTRACT, "research": RESEARCH, "advise": ADVISE, "context": CONTEXT, "gather": GATHER,
-        "model": DEFAULT_CLAUDE,
+        "model": DEFAULT_CLAUDE, "steps": STEPS, "fields": field_rules(),
     }  # fmt: skip
     config = {"mode": "browser", "rules": rules, "sample": browser_sample(date.today())}
-    hosts = f" https://api.clari.com https://api.anthropic.com https://api.openai.com http://127.0.0.1:{HELPER_PORT}"
+    settings = settings or Settings()
+    if settings.tenant_id and settings.client_id:
+        # Saves every visitor typing these in. Neither is a secret.
+        config["microsoft"] = {
+            "tenantId": settings.tenant_id, "clientId": settings.client_id, "copilot": settings.copilot,
+        }  # fmt: skip
+    hosts = f" https://workiq.svc.cloud.microsoft https://api.clari.com https://api.anthropic.com https://api.openai.com http://127.0.0.1:{HELPER_PORT}"
     _write_assets(out, config, hosts)

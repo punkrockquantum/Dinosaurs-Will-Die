@@ -56,3 +56,9 @@
 body.ci-locked>*:not(.ci-login){visibility:hidden}
 @media(max-width:600px){.ci-bar{padding:8px 12px}#ci-app{padding:16px 12px 50px}.ci-meter{grid-template-columns:120px 1fr 58px}}
 @media print{.ci-bar,.ci-toast{display:none}}
+.ci-grid+.ci-row{margin-top:12px}
+.ci-values{display:grid;grid-template-columns:minmax(120px,240px) 1fr;gap:4px 16px;margin:8px 0}
+.ci-values dt{color:var(--muted)}
+.ci-values dd{margin:0;overflow-wrap:anywhere}
+.ci-request{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;background:none;border:1px solid var(--line);border-radius:8px;padding:12px}
+@media(max-width:600px){.ci-values{grid-template-columns:1fr;gap:0}.ci-values dd{margin-bottom:8px}}

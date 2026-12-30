@@ -62,20 +62,20 @@ shortcut.
 - **Overview** shows every account, all open opportunities, and a map of how accounts depend on each
   other. Links you confirm are solid; links suggested from shared places, owners, contacts or
   mentions are dashed; links to an account with an open high risk are red.
-- **Pull from Copilot** asks Copilot for everything it can find about your accounts, using a ready-made
-  prompt. If you have no accounts yet, it finds the customers you work with. There are two ways it runs:
-  - **With nothing set up,** it opens Copilot with the prompt filled in. You press Send, copy the
-    answer, and click **Paste the answer**.
-  - **With one-click access,** it asks Copilot directly and brings the answer back. This needs IT's
-    approval and a Microsoft 365 Copilot licence, and uses a Microsoft interface that is still in beta
-    ([setup guide](docs/SETUP.md#one-click-copilot)).
+- **Pull from Copilot** asks Copilot from inside the dashboard and brings the answers back. It asks four
+  ready-made questions about each account: the relationship, the opportunity, the sites and requirements,
+  and the team and actions. If you have no accounts yet, it finds the customers you work with.
+  - **Filling in the Playbook:** approved answers fill the matching fields on the Playbook tabs. Statuses
+    that record a check, an approval or a customer's acceptance are never filled in for you.
+  - **Before the first pull,** IT must approve the page once
+    ([setup guide](docs/SETUP.md#one-click-copilot)). The page gives you the request to send them.
 - **Connections** is where you connect sources:
 
   | Source | What you need |
   | --- | --- |
   | Outlook, Teams chats and calendar | Two IDs from IT, who register the app once ([setup guide](docs/SETUP.md#browser-workspace-only)) |
   | Clari | A Clari API key, and the opportunity IDs under **Edit details** on each account |
-  | Copilot | Nothing, or IT approval for one-click access |
+  | Copilot | IT approval, once ([setup guide](docs/SETUP.md#one-click-copilot)) |
   | AI model (web research, message reading, suggested actions) | A Claude or OpenAI API key |
   | Other systems, through MCP | A Claude or OpenAI key, the MCP server's address, and the tools it may use |
   | Claude Enterprise sign-in, a company AI service, scripts | The [Playbook Helper](docs/SETUP.md#playbook-helper), which is included in the installer |

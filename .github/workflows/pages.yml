@@ -86,6 +86,7 @@ jobs:
     env:
       PLAYBOOK_TENANT_ID: ${{ vars.PLAYBOOK_TENANT_ID }}
       PLAYBOOK_CLIENT_ID: ${{ vars.PLAYBOOK_CLIENT_ID }}
+      PLAYBOOK_COPILOT: ${{ vars.PLAYBOOK_COPILOT || 'workiq' }}
       PLAYBOOK_SITE_HOST: ${{ vars.PLAYBOOK_SITE_HOST }}
       PLAYBOOK_SITE_PATH: ${{ vars.PLAYBOOK_SITE_PATH }}
       PLAYBOOK_LIBRARY: ${{ vars.PLAYBOOK_LIBRARY || 'Playbook' }}
@@ -94,7 +95,7 @@ jobs:
       - uses: astral-sh/setup-uv@v7
       - id: pages
         uses: actions/configure-pages@v6
-      - if: vars.PLAYBOOK_TENANT_ID != ''
+      - if: vars.PLAYBOOK_SITE_HOST != ''
         run: uv run playbook build-site --out site/app
       - run: uv run python installer/build.py --url "$SITE_URL" --out site
         env:
