@@ -6,6 +6,12 @@ setup, sites and map, team, tasks, assessment, closure, document templates, and 
 It is a single self-contained page with no backend, database or external calls. This is the blank
 template; it contains no customer data.
 
+This tool will be further developed to integrate with various enterprise applications via API. 
+
+Ultimately, this is a commercial tool that can assimilate data from multiple sources and run agents across multiple users from a typical account team. The goal is to identify opportunities for strengthening partnership and commercial opportunities for both partners via an automated intelligence and operations engine.
+
+As AI evolves, so does the complexity of infrastructure and therefore this tool provides business intelligence and operational strength to outpace the market.
+
 ## Run it
 
 Download the file for your computer from [`dist/`](dist):
