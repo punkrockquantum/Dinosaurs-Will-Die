@@ -20,11 +20,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest, macos-15-intel, ubuntu-latest]
+        os: [windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
-    env:
+    env: &installer-env
       PLAYBOOK_UNATTENDED: "1"
-    steps:
+    steps: &installer-steps
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
         with:
@@ -55,6 +55,16 @@ jobs:
             sleep 1
           done
           exit 1
+
+  # Publishing does not wait for these: GitHub often has no Mac free and cancels the job.
+  installer-mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    env: *installer-env
+    steps: *installer-steps
 
   deploy:
     needs: [check, installer]
