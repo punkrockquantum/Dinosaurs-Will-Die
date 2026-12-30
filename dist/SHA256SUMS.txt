@@ -1,0 +1,4 @@
+d022f7c4ef019b782b09afb90543a36d08ea318067902d5b8e75c44e466f2d49  multi-site-playbook-linux-x64.tar.gz
+eb0b05325539227c557acb0a3afa82d6d6528bd4730cd61307eebb83febaf682  multi-site-playbook-macos-apple-silicon.tar.gz
+a1e2d56746ad51aaca6bb36f617028c681f96dd531e9b7ba654d8bd44e9fb0cb  multi-site-playbook-macos-intel.tar.gz
+1f53b1bb8befd2c08020c364db144654514ee006e37d6071f9daa5b2eb333fd2  multi-site-playbook-windows-x64.exe
