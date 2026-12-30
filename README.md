@@ -1,115 +1,166 @@
 # Dinosaurs-Will-Die
 
-Account intelligence dashboard: the Multi-Site Opportunity Playbook V7.2. It covers opportunity
-setup, sites and map, team, tasks, assessment, closure, document templates, and print or PDF output.
+Account intelligence dashboard built around the **Multi-Site Opportunity Playbook V7.2**. It covers
+opportunity setup, sites and map, pursuit team, tasks, global assessment, closure, document
+templates, and print/PDF output — extended with a Python intelligence and operations engine.
 
-There are two ways to use it:
-
-- **Offline:** `index.html`, or the executable, is a single self-contained page with no external
-  calls.
-- **Connected:** the same page plus Microsoft sign-in, a shared account dashboard, data from
-  Office 365, Excel, Clari and the web, super-user approval, a relationship score, recommended
-  actions, and PowerPoint and Word account plans.
+Ultimately, this is a commercial tool that assimilates data from multiple enterprise sources and
+runs agents across an account team to identify opportunities for strengthening partnerships and
+commercial outcomes. As AI evolves, so does the complexity of infrastructure; this tool provides
+the business intelligence and operational strength to outpace the market.
 
 The repository contains only the blank template and made-up sample data.
 
-This tool will be further developed to integrate with various enterprise applications via API. 
+## Two ways to use it
 
-Ultimately, this is a commercial tool that can assimilate data from multiple sources and run agents across multiple users from a typical account team. The goal is to identify opportunities for strengthening partnership and commercial opportunities for both partners via an automated intelligence and operations engine.
+- **Offline:** `index.html` (or the standalone executable in `dist/`) is a single self-contained
+  page with no external calls.
+- **Connected:** the same HTML UI wrapped with Microsoft single sign-on, a shared account dashboard
+  backed by SharePoint, automated data pulls, sense checks, super-user approvals, a relationship
+  heat score, recommended actions, and PowerPoint/Word account plan generation.
 
-As AI evolves, so does the complexity of infrastructure and therefore this tool provides business intelligence and operational strength to outpace the market.
+## Connected capabilities
 
-## Run it
+- **Sign-in & roles:** Microsoft Entra ID single sign-on with Viewer, Contributor, and Super-user
+  roles enforced by SharePoint folder permissions.
+- **Data connectors:** per-user Office 365 (Outlook mail, Teams chats, calendar, OneDrive/SharePoint
+  Excel files), Clari opportunities, Excel report uploads, and a plug-in entry point for adding
+  more sources.
+- **One-click company research:** searches public web sources for recent news, leadership changes,
+  expansion, and risks, and queues cited findings for review.
+- **AI models:** supports the Claude CLI (`claude-cli`), the Claude API (`anthropic`), or any
+  OpenAI-compatible endpoint (`openai-compatible`). Web research requires `claude-cli` or
+  `anthropic`.
+- **Sense checks & super-user approval:** every incoming item is checked for date freshness,
+  source strength, account relevance, and conflicts with approved data. Only extracted facts, a
+  short excerpt (up to 300 characters), the date, and a link to the original are stored. Nothing
+  reaches the dashboard until a super-user approves it.
+- **Relationship heat score & actions:** calculates a transparent 0–100 relationship score,
+  generates evidence-backed recommended actions, and tracks score movement as actions are
+  completed.
+- **Account plans:** generates PowerPoint (`.pptx`) and Word (`.docx`) account planning documents
+  from approved data only.
 
-Download the file for your computer from [`dist/`](dist):
+## Quick start: connected demo
 
-| Computer | File |
-| --- | --- |
-| Windows | `multi-site-playbook-windows-x64.exe` |
-| Mac (Apple silicon) | `multi-site-playbook-macos-apple-silicon.tar.gz` |
-| Mac (Intel) | `multi-site-playbook-macos-intel.tar.gz` |
-| Linux | `multi-site-playbook-linux-x64.tar.gz` |
-
-Unpack it if it is a `.tar.gz`, then run the program. The Playbook opens in your browser. Keep the
-program's window open while you work, and close it to quit.
-
-The executables are not code-signed, so Windows SmartScreen or macOS Gatekeeper may warn on first
-launch. `dist/SHA256SUMS.txt` lists checksums. You can also skip the executable and open
-`index.html` directly in Edge or Chrome.
-
-## Try the connected version
-
-You need [uv](https://docs.astral.sh/uv/). No accounts or keys are needed: the demo uses sample
-data and a pretend sign-in.
+Requires [uv](https://docs.astral.sh/uv/). No Microsoft, Clari, or AI accounts are needed — the
+demo runs locally with sample data and a simulated sign-in.
 
 ```bash
 uv run playbook demo
 ```
 
-Open http://127.0.0.1:47331 and choose a role. Open an account, use **Research the company** or
-**Update from my Office 365**, then review the results under **Approvals**. Nothing reaches the
-dashboard until a super-user approves it. Delete the `.playbook-data` folder to start again.
+Open `http://127.0.0.1:47331` and pick a role (`Super-user`, `Contributor`, or `Viewer`). Open an
+account, run **Research the company**, **Update from my Office 365**, or **Suggest actions**, then
+review the queued items under **Approvals**. Delete `.playbook-data/` to reset the demo.
 
-To use a real model in the demo, set `PLAYBOOK_PROVIDER` to `claude-cli` (uses the Claude command
-you are already signed in to) or `anthropic` (needs `ANTHROPIC_API_KEY`).
+To test with a real model in demo mode, set `PLAYBOOK_PROVIDER` to `claude-cli` (uses your local
+signed-in `claude` CLI) or `anthropic` (with `ANTHROPIC_API_KEY`).
 
-To connect real accounts and publish the page, follow [docs/SETUP.md](docs/SETUP.md).
+## Quick start: offline executable
 
-### Relationship score
+Download the build for your platform from [`dist/`](dist):
 
-A weighted average out of 100: engagement 25%, sentiment 20%, stakeholders 20%, commercial 15%,
-risk 10% and action delivery 10%. Parts without data are left out, and there is no score until half
-the weight is covered. The formula is a starting point; change it in `playbook/scoring.py` and
-`playbook/web/connected.js` together. A test fails if the two differ.
+| Platform | File |
+| --- | --- |
+| Windows (x64) | `multi-site-playbook-windows-x64.exe` |
+| macOS (Apple silicon) | `multi-site-playbook-macos-apple-silicon.tar.gz` |
+| macOS (Intel) | `multi-site-playbook-macos-intel.tar.gz` |
+| Linux (x64) | `multi-site-playbook-linux-x64.tar.gz` |
+
+Unpack `.tar.gz` archives, then run the executable. The Playbook opens in your browser on
+`127.0.0.1:47321` (`-port` changes it, `-no-browser` skips opening a browser). Keep the terminal
+window open while working and close it to quit.
+
+The executables are not code-signed, so Windows SmartScreen or macOS Gatekeeper may warn on first
+launch. Checksums are in `dist/SHA256SUMS.txt`. You can also open `index.html` directly in Edge or
+Chrome.
+
+## Connecting to Microsoft 365, Clari, and hosting
+
+See [docs/SETUP.md](docs/SETUP.md) for the full setup guide covering Entra ID app registration,
+SharePoint library permissions, publishing the static page (GitHub Pages or an internal web
+server), and running the worker.
+
+CLI commands:
+
+```bash
+uv run playbook demo         # local demo with sample data
+uv run playbook worker       # run queued jobs for your signed-in account (--shared for team jobs)
+uv run playbook build-site   # build the static hosted page into site/
+uv run playbook check-model  # verify the configured AI model connection
+```
+
+## Reference
+
+### Relationship heat score
+
+A weighted average out of 100:
+
+| Component | Weight |
+| --- | --- |
+| Engagement | 25% |
+| Sentiment | 20% |
+| Stakeholders | 20% |
+| Commercial momentum | 15% |
+| Risk position | 10% |
+| Action delivery | 10% |
+
+Components without data are excluded, and no score is shown until at least 50% of the weight is
+covered. The formula is a starting point; update `playbook/scoring.py` and
+`playbook/web/connected.js` together (a test fails if they diverge).
 
 ### Excel reports
 
-The importer looks for a header row in the first 15 rows with a name or title column and at least
-one other known column, such as Account Name, Stage, Amount, Role, Severity, Owner, Close Date or
-Last Modified. Rows about other accounts are skipped. The accepted names are listed in
-`playbook/connectors/excel.py`.
+The importer scans the first 15 rows for a header row containing a name/title column and at least
+one other known column (such as `Account Name`, `Stage`, `Amount`, `Role`, `Severity`, `Owner`,
+`Close Date`, or `Last Modified`). Rows for other accounts are skipped. See
+`playbook/connectors/excel.py` for all recognised column names.
 
 ### Adding a data source
 
-Write a class with `pull(account, context)` that returns facts or messages (see
-`playbook/connectors/base.py`) and register it under `playbook.connectors` in `pyproject.toml`. Then
-add its name to the request types in `playbook/models.py` and a button in `connected.js`.
+Implement a class with `pull(account, context)` returning facts or messages (see
+`playbook/connectors/base.py`), register it under `playbook.connectors` in `pyproject.toml`, add
+its name to `Request.type` in `playbook/models.py`, and add a trigger button in
+`playbook/web/connected.js`.
 
-## Your data
+## Data and security notes
 
-These points are about the offline version; see [docs/SETUP.md](docs/SETUP.md) for the connected one.
+- **Offline mode:** **Save Draft** stores data in your browser's local storage for that origin;
+  drafts saved from `index.html` opened as a file do not carry over to the executable (use **Export
+  JSON** / **Import** to move them).
+- **Connected mode:** account data stays in your SharePoint library behind Microsoft sign-in. See
+  [docs/SETUP.md](docs/SETUP.md) for privacy and permission details.
+- **Public repository:** do not commit exported customer JSON or API keys.
 
+## Repository layout & development
 
-- **Save Draft** stores a copy in this browser on this computer. Use **Export JSON** for backups
-  and sharing.
-- Drafts belong to the address they were saved from. Drafts saved from `index.html` opened as a
-  file do not appear in the executable, or the reverse. Move them with JSON export and import.
-- The program accepts connections from this computer only. It uses port 47321; `-port` changes it
-  and `-no-browser` stops it opening a browser.
-- This repository is public. Do not commit exported customer JSON.
+- `index.html` — standalone Playbook V7.2 UI (unchanged)
+- `source-archive/` — original Markdown source parts and `reconstruct.py`
+- `main.go`, `main_test.go`, `build.sh`, `dist/` — offline Go launcher and cross-platform builds
+- `playbook/` — Python library, connectors, worker, document generator, and connected UI panel
+- `tests/` — Python and browser-parity test suite
+- `docs/SETUP.md` — Microsoft 365, SharePoint, and hosting guide
+- `.github/workflows/pages.yml` — manual GitHub Pages publish workflow
 
-## Development
-
-- `index.html`: the application
-- `main.go`: the launcher, which embeds `index.html`
-- `source-archive/`: the original Markdown source parts and `reconstruct.py`, which rebuilds
-  `index.html` from them
-
-- `playbook/`: the Python library, worker and connected panel
-- `tests/`: its tests
+Run the Python checks:
 
 ```bash
 uv run pytest
 uv run ruff check .
 ```
 
-For the executable, with Go 1.22 or later:
+Run the Go tests and rebuild `dist/` (Go 1.22+):
 
 ```bash
 go test ./...
 go run .
-./build.sh   # rebuilds dist/
+./build.sh
 ```
 
-A test pins `index.html` to the published V7.2 SHA256. Update the hash in `main_test.go` when you
-change the page on purpose.
+A Go test pins `index.html` to the published V7.2 SHA256. Update the hash in `main_test.go` only
+when changing `index.html` intentionally.
+
+## License
+
+Apache 2.0 — see [LICENSE](LICENSE).
