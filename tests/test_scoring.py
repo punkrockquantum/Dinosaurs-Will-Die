@@ -12,11 +12,13 @@ import httpx
 import pytest
 from openpyxl import Workbook
 
+from playbook.checks import check_fact
 from playbook.config import Settings
 from playbook.connectors.base import Context
 from playbook.connectors.clari import ClariConnector
 from playbook.connectors.excel import COLUMNS, SENIOR, TYPES, parse_workbook
 from playbook.demo import _records
+from playbook.extract import CONTEXT, context_prompt
 from playbook.models import AccountInfo, Action, Fact, Proposal, Record, Source
 from playbook.scoring import score
 
@@ -281,3 +283,30 @@ def test_links_are_added_once_and_can_be_removed():
     assert added.links == [link]
     gone = decide(added, Proposal(account="northwind-cloud", type="link", payload=link | {"removed": True}))
     assert gone.links == [] and len(gone.audit) == 2
+
+
+@needs_node
+def test_browser_and_python_give_assistants_the_same_prompt():
+    cases = [[], ["Acme $& Labs"], ["Acme", 'Café "One"']]
+    theirs = node("console.log(JSON.stringify(x.c.map(c=>m.contextPrompt(x.t,c))))", {"c": cases, "t": CONTEXT})
+    assert theirs == [context_prompt(c) for c in cases]
+
+
+@needs_node
+def test_copilot_links_are_kept_only_when_copilot_cited_them():
+    item = {"account": "Acme", "kind": "risk", "key": "k", "title": "t", "date": "2026-05-30", "source": "Weekly call"}
+    made_up = item | {"source": "Nothing", "url": "https://made.up/x"}
+    answer = "Here you go:\n```json\n" + json.dumps([item, made_up, {"kind": "gossip"}]) + "\n```"
+    answer = answer.replace('"t"', '"<Person>Jo</Person> left[^1^]"')
+    result = node(
+        "console.log(JSON.stringify(m.contextFacts(m.answerItems(x.a),'copilot','Copilot',x.c)))",
+        {"a": answer, "c": [{"name": "Weekly call", "url": "https://teams.microsoft.com/l/1"}]},
+    )
+    facts = [f["fact"] for f in result["facts"]]
+    assert [f["source"]["url"] for f in facts] == ["https://teams.microsoft.com/l/1", ""] and result["dropped"] == 1
+    assert facts[0]["title"] == "Jo left" and facts[0]["observed_on"] == "2026-05-30"
+    for fact in facts:
+        ours = check_fact(Fact(**fact), AccountInfo(slug="acme", name="Acme"), Record(account=AccountInfo(slug="acme", name="Acme")), TODAY, about_account=True)  # fmt: skip
+        theirs = node("console.log(JSON.stringify(m.checkFact(x.f,x.r.account,x.r,'2026-06-01',true)))", {"f": fact, "r": {"account": {"name": "Acme"}, "facts": []}})  # fmt: skip
+        assert [f.model_dump() for f in ours] == theirs
+        assert theirs[-1]["level"] == ("info" if fact["source"]["url"] else "warn")

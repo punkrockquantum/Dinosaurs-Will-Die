@@ -54,14 +54,19 @@ class ClaudeCLI:
     def __init__(self, model: str = ""):
         self.model = model
 
-    def _run(self, system: str, prompt: str, tools: str) -> str:
+    @staticmethod
+    def _executable() -> str:
         executable = shutil.which("claude")
         if not executable:
             raise ModelError("The claude command is not installed on this computer")
+        return executable
+
+    def _run(self, system: str, prompt: str, tools: str, extra: list[str] | None = None) -> str:
         command = [
-            executable, "-p", "--output-format", "json", "--no-session-persistence", "--safe-mode",
-            "--strict-mcp-config", "--system-prompt", system, "--tools", tools,
+            self._executable(), "-p", "--output-format", "json", "--no-session-persistence",
+            "--system-prompt", system, "--tools", tools,
         ]  # fmt: skip
+        command += extra if extra is not None else ["--safe-mode", "--strict-mcp-config"]
         if tools:
             command += ["--allowedTools", tools]
         if self.model:
@@ -89,6 +94,32 @@ class ClaudeCLI:
 
     def research(self, system: str, prompt: str) -> Research:
         return Research(parse_items(self._run(system, prompt, "WebSearch")))
+
+    def servers(self) -> list[str]:
+        """The MCP servers and connectors already set up in Claude on this computer."""
+        with tempfile.TemporaryDirectory() as empty:
+            try:
+                done = subprocess.run(  # noqa: S603 - fixed command
+                    [self._executable(), "mcp", "list"], capture_output=True, text=True, encoding="utf-8",
+                    timeout=90, cwd=empty, check=False,
+                )  # fmt: skip
+            except subprocess.TimeoutExpired as error:
+                raise ModelError("Claude took too long to list its connections") from error
+        return re.findall(r"^(\S.*?): .+ - .+$", done.stdout, re.MULTILINE)
+
+    def gather(self, system: str, prompt: str, servers: list[str]) -> list[dict[str, Any]]:
+        """Lets Claude use only the chosen servers. Its built-in tools, such as files and commands, stay off."""
+        known = self.servers()
+        if not servers or not set(servers) <= set(known):
+            raise ModelError("Choose at least one of the connections set up in Claude on this computer")
+
+        def rule(name: str) -> str:
+            return "mcp__" + re.sub(r"[^a-zA-Z0-9_-]", "_", name)
+
+        extra = ["--permission-mode", "dontAsk", "--allowedTools", ",".join(map(rule, servers))]
+        if others := [rule(name) for name in known if name not in servers]:
+            extra += ["--disallowedTools", ",".join(others)]
+        return parse_items(self._run(system, prompt, "", extra))
 
 
 def _post(client: httpx.Client, url: str, headers: dict[str, str], body: dict[str, Any]) -> dict[str, Any]:

@@ -38,19 +38,21 @@ main() {
     app="$("$uv" tool dir --bin)/playbook"
 
     if [ "$(uname -s)" = Darwin ]; then
-        link="$HOME/Desktop/Account Playbook.command"
         mkdir -p "$HOME/Desktop"
-        printf '#!/bin/sh\nexec "%s" demo --open\n' "$app" >"$link"
-        chmod +x "$link"
+        printf '#!/bin/sh\nexec "%s" demo --open\n' "$app" >"$HOME/Desktop/Account Playbook.command"
+        printf '#!/bin/sh\nexec "%s" helper\n' "$app" >"$HOME/Desktop/Playbook Helper.command"
+        chmod +x "$HOME/Desktop/Account Playbook.command" "$HOME/Desktop/Playbook Helper.command"
         where="your desktop"
     else
-        link="${XDG_DATA_HOME:-$HOME/.local/share}/applications/account-playbook.desktop"
-        mkdir -p "$(dirname "$link")"
-        printf '[Desktop Entry]\nType=Application\nName=Account Playbook\nExec="%s" demo --open\nTerminal=true\nCategories=Office;\n' "$app" >"$link"
+        menu="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+        mkdir -p "$menu"
+        printf '[Desktop Entry]\nType=Application\nName=Account Playbook\nExec="%s" demo --open\nTerminal=true\nCategories=Office;\n' "$app" >"$menu/account-playbook.desktop"
+        printf '[Desktop Entry]\nType=Application\nName=Playbook Helper\nExec="%s" helper\nTerminal=true\nCategories=Office;\n' "$app" >"$menu/playbook-helper.desktop"
         where="your applications menu"
     fi
     echo
     echo "Done. Open \"Account Playbook\" from $where at any time."
+    echo "\"Playbook Helper\" connects Claude and other tools to the Playbook in your browser."
     if [ -z "${PLAYBOOK_UNATTENDED:-}" ]; then
         rm -rf "$work"
         exec "$app" demo --open

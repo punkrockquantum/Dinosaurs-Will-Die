@@ -62,20 +62,31 @@ shortcut.
 - **Overview** shows every account, all open opportunities, and a map of how accounts depend on each
   other. Links you confirm are solid; links suggested from shared places, owners, contacts or
   mentions are dashed; links to an account with an open high risk are red.
+- **Pull from Copilot** asks Copilot for everything it can find about your accounts, using a ready-made
+  prompt. If you have no accounts yet, it finds the customers you work with. There are two ways it runs:
+  - **With nothing set up,** it opens Copilot with the prompt filled in. You press Send, copy the
+    answer, and click **Paste the answer**.
+  - **With one-click access,** it asks Copilot directly and brings the answer back. This needs IT's
+    approval and a Microsoft 365 Copilot licence, and uses a Microsoft interface that is still in beta
+    ([setup guide](docs/SETUP.md#one-click-copilot)).
 - **Connections** is where you connect sources:
 
   | Source | What you need |
   | --- | --- |
   | Outlook, Teams chats and calendar | Two IDs from IT, who register the app once ([setup guide](docs/SETUP.md#browser-workspace-only)) |
   | Clari | A Clari API key, and the opportunity IDs under **Edit details** on each account |
-  | Claude (web research, message reading, suggested actions) | An Anthropic API key |
+  | Copilot | Nothing, or IT approval for one-click access |
+  | AI model (web research, message reading, suggested actions) | A Claude or OpenAI API key |
+  | Other systems, through MCP | A Claude or OpenAI key, the MCP server's address, and the tools it may use |
+  | Claude Enterprise sign-in, a company AI service, scripts | The [Playbook Helper](docs/SETUP.md#playbook-helper), which is included in the installer |
   | Spreadsheets | An `.xlsx` or `.csv` file; one with an `Account` column adds all your accounts |
 
 - **Refresh:** Microsoft 365 and Clari are read every five minutes while the page is open and visible.
   Spreadsheets update only when you import them again.
 - **Approval:** anything pulled in waits under **Approvals** before it reaches the dashboard.
-- **Without Claude,** messages are only searched for key phrases. With it, the text of messages that
-  mention an account is sent to Anthropic, so check that your company allows this.
+  Copilot and AI searches run only when you click.
+- **Without an AI model,** messages are only searched for key phrases. With one, the text of messages
+  that mention an account is sent to that service, so check that your company allows this.
 - **Storage:** accounts are saved unencrypted in that browser, on that computer, and are lost if you
   clear browsing data. Use **Download a backup**, or add a SharePoint site for confidential or team
   data. API keys are never saved; enter them again after a reload.
@@ -130,6 +141,10 @@ uv run playbook demo         # local demo with sample data
 uv run playbook worker       # run queued jobs for your signed-in account (--shared for team jobs)
 uv run playbook build-site   # build the static hosted page into site/
 uv run playbook check-model  # verify the configured AI model connection
+uv run playbook helper       # connect this computer's Claude sign-in and tools to the browser workspace
+uv run playbook mcp          # MCP server that lets an assistant send findings
+uv run playbook prompt       # print the canned prompt for any assistant
+uv run playbook add FILE     # send in an assistant's answer ("-" reads standard input)
 ```
 
 ## Reference

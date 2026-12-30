@@ -104,8 +104,12 @@ def browser_sample(today: date) -> dict[str, Any]:
             for m in SampleOffice365().pull(account, context).messages
         ],
         "clari": [f.model_dump(mode="json") for f in SampleClari().pull(account, context).facts],
+        "copilot": [
+            {"account": "{name}", "kind": "person", "key": "sam okafor", "title": "Sam Okafor", "value": "Head of Data Centre Strategy", "senior": True, "date": (today - timedelta(days=5)).isoformat(), "source": "Sample: planning call", "url": "https://example.com/planning-call"},
+            {"account": "{name}", "kind": "commitment", "key": "power study", "title": "Share the power study", "value": "Promised to {name} on the planning call", "due": (today + timedelta(days=12)).isoformat(), "date": (today - timedelta(days=5)).isoformat(), "source": "Sample: planning call"},
+        ],
         "research": [f.model_dump(mode="json") for f in research(record, today)],
-    }
+    }  # fmt: skip
 
 
 def connector(name: str):

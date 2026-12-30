@@ -5,7 +5,7 @@
   'use strict';
 
   const {
-    score, decide, factsByKeyword, checkFact, advise, ruleActions, factMark, actionMark, sheetFacts, opportunities, findLinks, linkWarning, newId, PARTS,
+    score, decide, factsByKeyword, checkFact, advise, ruleActions, factMark, actionMark, contextMark, contextPrompt, contextFacts, answerItems, mentionedIn, sheetFacts, opportunities, findLinks, linkWarning, newId, PARTS,
   } = window.PlaybookLogic;
   const Sources = window.PlaybookSources;
   const EVERY = 5 * 60000;
@@ -19,7 +19,7 @@
       else if (k in node && k !== 'list') node[k] = v;
       else node.setAttribute(k, v);
     }
-    node.append(...children.flat().filter((c) => c !== null && c !== undefined && c !== false));
+    node.append(...children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false));
     return node;
   };
   const button = (text, run, kind = 'secondary', props = {}) => {
@@ -35,7 +35,7 @@
   const card = (title, ...body) => el('section', { className: 'ci-card' }, title && el('h3', {}, title), ...body);
   const today = () => new Date().toISOString().slice(0, 10);
   const nice = (iso) => (iso ? new Date(iso.length === 10 ? iso + 'T12:00:00Z' : iso).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : 'not dated');
-  const SYSTEMS = { outlook: 'Outlook', teams: 'Teams', calendar: 'Calendar', excel: 'Excel', clari: 'Clari', web: 'Public web', manual: 'Entered by hand' };
+  const SYSTEMS = { outlook: 'Outlook', teams: 'Teams', calendar: 'Calendar', excel: 'Excel', clari: 'Clari', web: 'Public web', manual: 'Entered by hand', copilot: 'Copilot', assistant: 'AI assistant' };
   const JOBS = { office365: 'Office 365 update', clari: 'Clari update', excel: 'Excel import', research: 'Company research', actions: 'Action suggestions', plan_pptx: 'PowerPoint plan', plan_docx: 'Word plan' };
   function toast(text) {
     document.querySelector('.ci-toast')?.remove();
@@ -48,8 +48,8 @@
 
   let config, store, me;
   // What this page can read by itself. Anything missing is run by a worker, if the workspace has one.
-  const live = { office365: null, clari: null, claude: null, research: null };
-  const state = { view: 'playbook', slug: null, records: new Map(), proposals: [], jobs: [], error: '', updated: null, syncing: false, notes: [], microsoft: '' };
+  const live = { office365: null, clari: null, ai: null, research: null, copilot: null, helper: null };
+  const state = { view: 'playbook', slug: null, records: new Map(), proposals: [], jobs: [], error: '', updated: null, syncing: false, notes: [], microsoft: '', asking: '', paste: null, strangers: new Map(), servers: [], helperServers: null };
   let main, bar, timer, watching = false, dirty = false, shown = '';
 
   // Choices for this browser only. Never holds a key or a password.
@@ -118,11 +118,11 @@
     return new Set([...await Promise.all(record.facts.map(factMark)), ...record.audit.map((a) => a.fingerprint), ...waiting].filter(Boolean));
   }
 
-  async function sendFacts(record, facts, aboutAccount) {
+  async function sendFacts(record, facts, aboutAccount, markOf = factMark) {
     const known = await knownMarks(record);
     let added = 0;
     for (const f of facts) {
-      const mark = await factMark(f);
+      const mark = await markOf(f);
       if (known.has(mark)) continue;
       known.add(mark);
       const flags = checkFact(f, record.account, record, today(), aboutAccount);
@@ -142,7 +142,7 @@
       const known = await knownMarks(record);
       const titles = new Set(record.actions.map((a) => a.title.toLowerCase()));
       let added = 0;
-      for (const a of [...ruleActions(record, today()), ...(live.claude ? await live.claude.actions(record) : [])]) {
+      for (const a of [...ruleActions(record, today()), ...(live.ai ? await live.ai.actions(record) : [])]) {
         const mark = await actionMark(a);
         if (known.has(mark) || titles.has(a.title.toLowerCase())) continue;
         known.add(mark);
@@ -154,10 +154,10 @@
     const found = type === 'research' ? await live.research.research(account) : await live[type].pull(account, reader);
     const facts = [...found.facts], notes = [...found.notes];
     let read = null;
-    if (found.messages && live.claude) {
+    if (found.messages && live.ai) {
       read = readBefore(slug);
       const fresh = found.messages.filter((m) => !read.has(m.id));
-      const { facts: said, dropped } = await live.claude.extract(account, fresh);
+      const { facts: said, dropped } = await live.ai.extract(account, fresh);
       facts.push(...said);
       if (dropped) notes.push(`Discarded ${dropped} suggestions the messages did not support`);
       fresh.forEach((m) => read.add(m.id));
@@ -169,17 +169,195 @@
 
   /** Runs a job here if this page has the source, on the worker if there is one, or explains what to connect. */
   async function run(type, slug) {
-    const here = type === 'actions' ? live.claude || !store.worker : live[type];
+    const here = type === 'actions' ? live.ai || !store.worker : live[type];
     if (here) {
       toast(`${JOBS[type]} started`);
       const { added, notes } = await pull(type, state.records.get(slug).data);
       await refresh();
       toast([added ? `${added} new ${added === 1 ? 'item' : 'items'} waiting for approval` : 'Nothing new was found', ...notes].join('. '));
     } else if (type === 'office365' && store.ms) {
-      if (confirm('Microsoft will ask you to let this page read your mail, chats and calendar. Continue?')) await store.ms.allowMail();
+      if (confirm('Microsoft will ask you to let this page read your mail, chats and calendar. Continue?')) await store.ms.allow(Sources.MAIL);
     } else if (store.worker) await ask(type, slug);
-    else { show('connections'); toast(`Connect ${{ office365: 'Microsoft 365', clari: 'Clari', research: 'Claude' }[type]} first`); }
+    else { show('connections'); toast(`Connect ${{ office365: 'Microsoft 365', clari: 'Clari', research: 'an AI model' }[type]} first`); }
   }
+
+  // ---- Asking an assistant to search the user's own work ----
+
+  const items = (n) => `${n} new ${n === 1 ? 'item' : 'items'} waiting for approval`;
+  const refusals = () => settings.ignored || [];
+  /** What this account already has, so an assistant uses the same names for it. */
+  const knownKeys = (slug) => [...state.records.get(slug).data.facts, ...pendingFor(slug).filter((p) => p.type === 'fact').map((p) => p.payload)].map((f) => `${f.kind}: ${f.key}`);
+  const sameSubject = (record) => {
+    const have = new Set(record.facts.map((f) => `${f.kind}|${f.key}|${f.value.trim().toLowerCase()}`));
+    return (f) => have.has(`${f.kind}|${f.key}|${f.value.trim().toLowerCase()}`);
+  };
+
+  /** Files an assistant's findings under their accounts. Ones for accounts not in this workspace wait for a decision. */
+  async function receive(found, system, name, { slug = '', citations = null, entry = '' } = {}) {
+    const { facts, dropped } = contextFacts(found, system, name, citations);
+    const records = [...state.records.values()].map((r) => r.data);
+    const owner = (account) => (!account ? slug : (records.find((r) => r.account.slug === slugOf(account)) || records.find((r) => mentionedIn(r.account, account))
+      || records.find((r) => r.account.slug === slug && mentionedIn({ name: account }, r.account.name)))?.account.slug);
+    const groups = new Map();
+    let added = 0, elsewhere = 0;
+    for (const { account, fact } of facts) {
+      const to = owner(account);
+      if (to) groups.set(to, [...(groups.get(to) || []), fact]);
+      else if (slugOf(account) && !refusals().includes(slugOf(account))) {
+        const s = state.strangers.get(slugOf(account)) || { name: account, facts: [], entries: new Set() };
+        const key = (f) => `${f.kind}|${f.key}|${f.observed_on}`;
+        if (!s.facts.some((f) => key(f) === key(fact))) s.facts.push(fact);
+        if (entry) s.entries.add(entry);
+        state.strangers.set(slugOf(account), s);
+        elsewhere += 1;
+      }
+    }
+    for (const [to, list] of groups) {
+      const record = state.records.get(to).data, known = sameSubject(record);
+      added += await sendFacts(record, list.filter((f) => !known(f)), true, contextMark);
+    }
+    return { added, elsewhere, notes: dropped ? [`Left out ${dropped} incomplete ${dropped === 1 ? 'item' : 'items'}`] : [] };
+  }
+
+  const outcome = ({ added, elsewhere, notes }) => [added ? items(added) : elsewhere ? '' : 'Nothing new was found', elsewhere ? 'Some items are about accounts you have not added; see the Overview' : '', ...notes].filter(Boolean).join('. ');
+
+  /** Asks one account at a time, because long questions make assistants time out. */
+  async function gather(from, slug = '') {
+    if (state.asking) throw Error('A search is already running');
+    const slugs = slug ? [slug] : [...state.records.keys()];
+    const total = { added: 0, elsewhere: 0, notes: [] };
+    let refused = null;
+    try {
+      for (const [n, one] of (slugs.length ? slugs : ['']).entries()) {
+        state.asking = `Asking ${from.name}${one ? ` about ${nameOf(one)}` : ''}${slugs.length > 1 ? ` (${n + 1} of ${slugs.length})` : ''}...`;
+        drawBar();
+        try {
+          const { items: found, citations } = await from.gather(one ? [nameOf(one)] : [], one ? knownKeys(one) : [], from.chosen);
+          const result = await receive(found, from.system, from.name, { slug: one, citations });
+          total.added += result.added; total.elsewhere += result.elsewhere; total.notes.push(...result.notes);
+        } catch (e) {
+          total.notes.push(`${one ? `${nameOf(one)}: ` : ''}${e.message}`);
+          if ([0, 401, 403].includes(e.status)) { refused = e; break; }
+        }
+      }
+    } finally { state.asking = ''; drawBar(); }
+    state.notes = [...new Set(total.notes)];
+    await refresh();
+    if (refused && !total.added) throw refused;
+    toast(outcome(total));
+  }
+
+  /** The one-click button. Asks Copilot directly when allowed; otherwise opens Copilot with the prompt filled in. */
+  async function askCopilot(slug = '') {
+    if (live.copilot) {
+      try { await gather(live.copilot, slug); return; } catch (e) {
+        if (e.status !== 403) throw e;
+        live.copilot = null;
+        state.paste = { slug, note: e.message };
+        draw();
+        window.scrollTo(0, 0);
+        return;
+      }
+    }
+    state.paste = { slug };
+    openCopilot();
+    draw();
+    window.scrollTo(0, 0);
+  }
+
+  const LINKED = 40;
+  const pastePrompt = () => contextPrompt(config.rules.context, state.paste.slug ? [nameOf(state.paste.slug)] : [...state.records.keys()].slice(0, LINKED).map(nameOf));
+  function openCopilot() {
+    // Copied as well, because Microsoft can change how its page reads the address.
+    navigator.clipboard?.writeText(pastePrompt()).catch(() => {});
+    window.open(Sources.copilotLink(pastePrompt()), '_blank', 'noopener');
+  }
+
+  async function takeAnswer(text) {
+    let found;
+    try { found = answerItems(text); } catch { throw Error('That does not look like the full answer. In Copilot, use Copy under the reply, then paste it here.'); }
+    const { slug } = state.paste;
+    const result = await receive(found, 'copilot', 'Copilot', { slug });
+    state.paste = null;
+    await refresh();
+    toast(outcome(result));
+  }
+
+  function pasteCard() {
+    const box = el('textarea', { rows: 4, ariaLabel: 'Copilot’s answer', placeholder: 'Or paste the answer here' });
+    box.addEventListener('paste', () => setTimeout(() => takeAnswer(box.value).catch((e) => toast(e.message)), 0));
+    const many = !state.paste.slug && state.records.size > LINKED;
+    return card('Finish in Copilot', state.paste.note && el('p', { className: 'ci-error' }, state.paste.note),
+      el('ol', { className: 'ci-steps' }, el('li', {}, 'In the Copilot tab, press Send. The prompt is already filled in; if it is not, paste it, as it has been copied.'), el('li', {}, 'When Copilot has answered, use Copy under its reply.'), el('li', {}, 'Come back here and click Paste the answer.')),
+      many && muted(`This covers your first ${LINKED} accounts. Open an account to ask about one of the others.`),
+      el('div', { className: 'ci-row' }, button('Paste the answer', async () => {
+        let text;
+        try { text = await navigator.clipboard.readText(); } catch { box.focus(); throw Error('Your browser did not allow that. Click in the box and paste instead.'); }
+        await takeAnswer(text);
+      }, ''), button('Open Copilot', openCopilot), button('Cancel', () => { state.paste = null; dirty = false; draw(); })),
+      box, muted('To skip these steps, ask IT for direct Copilot access under Connections.'));
+  }
+
+  /** Findings for accounts that are not in this workspace. Adding an account is always a person's decision. */
+  function strangersCard() {
+    const settle = async (slug, add) => {
+      const { name, facts, entries } = state.strangers.get(slug);
+      if (add) {
+        await store.write(`approved/${slug}.json`, newRecord({ slug, name, aliases: [], domains: [], clari_opportunities: [] }));
+        await refresh(true);
+        await sendFacts(state.records.get(slug).data, facts, true, contextMark);
+      } else saveSettings({ ignored: [...refusals(), slug] });
+      state.strangers.delete(slug);
+      for (const id of entries) if (![...state.strangers.values()].some((s) => s.entries.has(id))) await live.helper?.done(id);
+    };
+    const all = [...state.strangers];
+    return card('Accounts found that you have not added', isSuper() ? null : muted('A super-user can add these.'), all.map(([slug, s]) => el('div', { className: 'ci-item ci-row' }, el('b', {}, s.name), muted(plural(s.facts.length, 'item')), el('span', { className: 'ci-space' }),
+      isSuper() && button('Add account', async () => { await settle(slug, true); await refresh(); toast(`${s.name} added. Its items are waiting for approval.`); }), button('Ignore', async () => { await settle(slug, false); draw(); }))),
+    isSuper() && all.length > 1 && button(`Add all ${all.length} accounts`, async () => { for (const [slug] of all) await settle(slug, true); await refresh(); toast(`${all.length} accounts added. Their items are waiting for approval.`); }, ''));
+  }
+
+  // ---- The Playbook helper on this computer ----
+
+  let sharedNames = '';
+  /** Collects what other tools have sent to the helper, and tells it which accounts to look for. */
+  async function collect() {
+    if (!live.helper || !canEdit() || store.sample) return;
+    const names = [...state.records.keys()].map(nameOf);
+    if (names.join() !== sharedNames) { await live.helper.accounts(names); sharedNames = names.join(); }
+    let added = 0;
+    for (const entry of await live.helper.inbox()) {
+      const result = await receive(entry.items, 'assistant', entry.from, { entry: entry.id });
+      added += result.added;
+      if (!result.elsewhere) await live.helper.done(entry.id);
+    }
+    if (added || state.strangers.size) await refresh(true);
+    if (added) toast(items(added));
+  }
+
+  async function connectHelper(token) {
+    const helper = Sources.helper(token, config.rules);
+    const { model } = await helper.status();
+    live.helper = helper;
+    sessionStorage.setItem(PREFIX + 'helper', token);
+    if (model && !live.ai) { live.ai = helper.model(model); live.research = live.ai; }
+    helper.servers().then((names) => { state.helperServers = names; if (!typing()) draw(); }).catch(() => { state.helperServers = []; });
+    await collect();
+  }
+  const dropHelper = () => {
+    if (live.ai && !live.ai.remote) { live.ai = null; live.research = null; }
+    live.helper = null;
+    state.helperServers = null;
+    sharedNames = '';
+    sessionStorage.removeItem(PREFIX + 'helper');
+  };
+
+  /** The connected model, if it also has tools it may search. */
+  function searcher() {
+    if (!live.ai?.gather) return null;
+    const chosen = live.ai.remote ? state.servers : (settings.helperServers || []).filter((n) => (state.helperServers || []).includes(n));
+    return chosen.length ? { ...live.ai, chosen } : null;
+  }
+  const pullButtons = (slug = '') => [button('Pull from Copilot', () => askCopilot(slug), ''), searcher() && button(`Pull from ${searcher().name}`, () => gather(searcher(), slug))];
 
   /** Reads every connected account system for every customer account. */
   async function syncAll() {
@@ -200,7 +378,7 @@
             added += result.added;
             state.notes.push(...result.notes);
           } catch (e) {
-            state.notes.push(`${SOURCES[type]}: ${e.message}`);
+            state.notes.push(`${JOBS[type]}: ${e.message}`);
             if (e.status === 401) break;
           }
         }
@@ -217,6 +395,7 @@
       if (document.hidden || state.syncing) return;
       if (autoOn() && (live.office365 || live.clari) && !store.sample && Date.now() - (state.updated || 0) >= EVERY) syncAll();
       else if (store.shared || isLocal()) refresh(true);
+      if (!state.asking) collect().catch(() => {});
     }, 30000);
   }
 
@@ -325,9 +504,10 @@
     const list = records.map((r) => ({ r, s: score(r, today()) })).sort((a, b) => (a.s.value ?? 101) - (b.s.value ?? 101));
     const head = el('div', { className: 'ci-row ci-split' },
       el('div', {}, el('h2', {}, 'Overview'), freshness()),
-      el('div', { className: 'ci-row' }, (live.office365 || live.clari) && !store.sample && canEdit() && button('Refresh now', syncAll),
-        isSuper() && button('Import accounts', () => pickFile((file) => importAccounts(file))), isSuper() && button('Add account', () => accountForm(), '')));
-    if (!list.length) return [head, card('No accounts yet', muted(isSuper() ? 'Add an account, or import a spreadsheet with an Account column to create several at once.' : 'A super-user needs to add the first account.'))];
+      el('div', { className: 'ci-row' }, canEdit() && config.rules && pullButtons(), (live.office365 || live.clari) && !store.sample && canEdit() && button('Refresh now', syncAll),
+        isSuper() && button('Import accounts', () => pickFile((file) => importAccounts(file))), isSuper() && button('Add account', () => accountForm())));
+    const found = state.strangers.size ? strangersCard() : null;
+    if (!list.length) return [head, found, card('No accounts yet', muted(isSuper() ? 'Pull from Copilot to find the customers you work with, import a spreadsheet with an Account column, or add an account yourself.' : 'A super-user needs to add the first account.'))];
     const open = records.flatMap((r) => r.actions).filter((a) => a.status !== 'Done');
     const overdue = open.filter((a) => a.due && a.due < today()).length;
     const deals = opportunities(records, today()), links = findLinks(records);
@@ -336,7 +516,7 @@
     const linksOf = (slug) => links.filter((l) => l.confirmed && (l.from === slug || l.to === slug)).length;
     const attention = list.filter(({ s }) => s.value !== null && s.value < 55).length;
     const order = [...links].sort((a, b) => Boolean(linkWarning(b, records, today())) - Boolean(linkWarning(a, records, today())) || b.confirmed - a.confirmed);
-    return [head,
+    return [head, found,
       el('div', { className: 'ci-tiles' }, tile(String(list.length), list.length === 1 ? 'account' : 'accounts'), tile(String(attention), 'need attention', attention),
         tile(String(deals.length), deals.length === 1 ? 'opportunity' : 'opportunities'), mw ? tile(`${Number(mw.toFixed(1))} MW`, 'in opportunities') : null,
         money ? tile(money.toLocaleString(undefined, { notation: 'compact', maximumFractionDigits: 1 }), 'total value, currencies not converted') : null,
@@ -465,7 +645,7 @@
       return ask('excel', record.account.slug, path);
     }
     const { items, notes } = sheetFacts(await Sources.readSheets(file), file.name, config.rules);
-    const ours = items.filter((i) => !i.account || window.PlaybookLogic.mentionedIn(record.account, i.account));
+    const ours = items.filter((i) => !i.account || mentionedIn(record.account, i.account));
     if (ours.length < items.length) notes.push(`Skipped ${plural(items.length - ours.length, 'row')} about other accounts`);
     const added = await sendFacts(record, ours.map((i) => i.fact), true);
     await refresh();
@@ -488,7 +668,7 @@
             await propose(slug, 'playbook', structuredClone(D));
           }))),
       canEdit() && card('Update this account', muted('New information waits for a super-user before it appears here.'),
-        el('div', { className: 'ci-row' }, button('Research the company', () => run('research', slug), ''), button('Update from my Office 365', () => run('office365', slug)),
+        el('div', { className: 'ci-row' }, config.rules && pullButtons(slug), button('Research the company', () => run('research', slug)), button('Update from my Office 365', () => run('office365', slug)),
           button('Update from Clari', () => run('clari', slug)), button('Import spreadsheet', () => pickFile((file) => importInto(file, r))), button('Suggest actions', () => run('actions', slug)))),
       canEdit() && card('Add information yourself', factForm(slug)),
       canEdit() && card('Account plan', store.worker ? [muted('Uses approved information only.'), el('div', { className: 'ci-row' },
@@ -540,19 +720,23 @@
     })];
   }
 
-  function draw() {
+  function drawBar() {
     bar.replaceChildren(
       ...[['playbook', 'Playbook'], ['dashboard', 'Overview'], ['approvals', 'Approvals'], ...(config.mode === 'browser' || store.ms ? [['connections', 'Connections']] : [])].map(([view, name]) => {
         const tab = el('button', { type: 'button', className: 'ci-tab', on: { click: () => show(view) } }, name, view === 'approvals' && state.proposals.length ? el('span', { className: 'ci-count' }, String(state.proposals.length)) : null);
         if (state.view === view || (view === 'dashboard' && state.view === 'account')) tab.setAttribute('aria-current', 'page');
         return tab;
       }),
-      el('span', { className: 'ci-space' }), store.sample ? el('span', { className: 'badge' }, 'Sample data') : (live.office365 || live.clari) && autoOn() ? el('span', { className: 'badge green' }, 'Live') : '',
+      el('span', { className: 'ci-space' }), state.asking ? el('span', { className: 'ci-busy', role: 'status' }, state.asking) : '', store.sample ? el('span', { className: 'badge' }, 'Sample data') : (live.office365 || live.clari) && autoOn() ? el('span', { className: 'badge green' }, 'Live') : '',
       el('span', { className: 'ci-muted' }, `${me.name} (${me.role === 'SuperUser' ? 'super-user' : me.role.toLowerCase()})`), button(config.mode === 'browser' && !store.shared ? 'Switch workspace' : 'Sign out', leave));
+  }
+
+  function draw() {
+    drawBar();
     dirty = false;
     if (state.view === 'playbook') return;
     const body = state.error ? [card('The dashboard could not load', el('p', { className: 'ci-error' }, state.error), button('Try again', refresh))] : { dashboard, account, approvals, connections }[state.view]();
-    main.replaceChildren(...body.flat(3).filter(Boolean));
+    main.replaceChildren(...[state.paste && !state.error && pasteCard(), ...body].flat(3).filter(Boolean));
   }
 
   function show(view) {
@@ -575,7 +759,10 @@
     show('dashboard');
     main.replaceChildren(muted('Loading accounts...'));
     startClock();
-    return refresh().then(() => { if (autoOn() && !store.sample) return syncAll(); }).catch((e) => toast(e.message));
+    return refresh().then(() => { if (autoOn() && !store.sample) return syncAll(); }).then(() => {
+      const token = config.mode === 'browser' && !store.sample && sessionStorage.getItem(PREFIX + 'helper');
+      return token && connectHelper(token).then(() => draw());
+    }).catch((e) => toast(e.message));
   }
 
   function gate(message, ...body) {
@@ -626,7 +813,7 @@
   function microsoftCard() {
     if (live.office365) return card('Microsoft 365', el('p', {}, status(true), ` ${state.microsoft}`), muted('Reads your mail, Teams chats and calendar for messages that name your accounts. Items marked private or confidential are skipped.'),
       el('div', { className: 'ci-row' }, button('Refresh now', syncAll), isLocal() && button('Disconnect', () => live.ms.signOut())));
-    if (store.ms) return card('Microsoft 365', el('p', {}, status(true, 'Signed in'), ' Mail, chats and calendar are not connected.'), muted('Facts found in your messages go to the shared approval list, where your team can see them.'), button('Connect mail, chats and calendar', () => store.ms.allowMail(), ''));
+    if (store.ms) return card('Microsoft 365', el('p', {}, status(true, 'Signed in'), ' Mail, chats and calendar are not connected.'), muted('Facts found in your messages go to the shared approval list, where your team can see them.'), button('Connect mail, chats and calendar', () => store.ms.allow(Sources.MAIL), ''));
     const old = settings.microsoft || {};
     const input = (label, value, hint) => el('label', {}, label, el('input', { value: value || '', placeholder: hint, maxLength: 300, autocomplete: 'off' }));
     const tenant = input('Directory (tenant) ID', old.tenantId, '00000000-0000-0000-0000-000000000000'), client = input('Application (client) ID', old.clientId, '00000000-0000-0000-0000-000000000000');
@@ -638,6 +825,7 @@
       el('details', {}, el('summary', {}, 'What to send IT'), el('p', {}, 'Please register a single-tenant app in Entra ID with:'), el('ul', {},
         el('li', {}, 'Platform: Single-page application. Redirect address: ', el('code', {}, location.origin + location.pathname)),
         el('li', {}, 'Delegated Microsoft Graph permissions: User.Read, Mail.Read, Chat.Read, Calendars.Read'),
+        el('li', {}, `For one-click Copilot, also: ${Sources.COPILOT.filter((x) => !Sources.MAIL.includes(x)).join(', ')}. These need an administrator's approval, and each user needs a Microsoft 365 Copilot licence.`),
         el('li', {}, 'Only if we use SharePoint: Sites.Selected, with write access to that one site')), el('a', { href: 'https://github.com/punkrockquantum/Dinosaurs-Will-Die/blob/main/docs/SETUP.md', target: '_blank', rel: 'noopener noreferrer' }, 'Full setup guide')),
       muted('With a SharePoint site, the workspace is shared and kept there. Without one, it stays in this browser. Existing accounts are not copied across.'),
       button('Sign in with Microsoft', async () => {
@@ -656,14 +844,82 @@
       }, ''));
   }
 
-  function keyCard(name, type, about, connect) {
-    if (live[type]) return card(name, el('p', {}, status(true)), muted(about), button('Disconnect', () => { live[type] = null; if (type === 'claude') live.research = null; draw(); }));
+  function copilotCard() {
+    const how = muted('Asks Copilot to search your email, chats, meetings and files with a ready-made prompt. Everything it finds waits for approval.');
+    if (live.copilot) return card('Copilot', el('p', {}, status(true)), how, el('div', { className: 'ci-row' }, button('Pull from Copilot', () => askCopilot(), '')));
+    return card('Copilot', el('p', {}, status(false, 'Works without setup')), how,
+      muted('For now, Pull from Copilot opens Copilot with the prompt filled in. You press Send, then paste the answer back.'),
+      el('div', { className: 'ci-row' }, button('Pull from Copilot', () => askCopilot(), ''), live.ms && button('Turn on one-click access', () => live.ms.allow(Sources.COPILOT))),
+      muted(live.ms ? 'One-click access lets this page ask Copilot directly. Microsoft may ask for an administrator’s approval, and you need a Microsoft 365 Copilot licence.' : 'To make it one click, connect Microsoft 365 below first.'));
+  }
+
+  function keyCard() {
+    const about = muted('Reads the opportunities whose IDs are set on each account. Set them under Edit details.');
+    if (live.clari) return card('Clari', el('p', {}, status(true)), about, button('Disconnect', () => { live.clari = null; draw(); }));
     const key = el('input', { type: 'password', autocomplete: 'off', maxLength: 500 });
-    return card(name, el('p', {}, status(false)), muted(about), el('div', { className: 'ci-row ci-form' }, el('label', { className: 'ci-wide' }, `${name} API key`, key), button('Connect', async () => {
+    return card('Clari', el('p', {}, status(false)), about, el('div', { className: 'ci-row ci-form' }, el('label', { className: 'ci-wide' }, 'Clari API key', key), button('Connect', async () => {
       if (!key.value.trim()) { key.focus(); throw Error('Enter the key'); }
-      await connect(key.value.trim());
+      live.clari = Sources.clari(key.value.trim());
+      if ([...state.records.values()].some((r) => r.data.account.clari_opportunities.length)) syncAll();
+      else toast('Connected. Add Clari opportunity IDs to an account to read them.');
       draw();
     }, '')), muted('The key is held only while this page is open. You enter it again after a reload.'));
+  }
+
+  function modelCard() {
+    const about = muted('Researches companies on the web, finds facts in your messages and suggests actions. This sends the text of matching messages to the AI service, so check your company allows it. Without it, messages are only searched for key phrases.');
+    if (live.ai) return card('AI model', el('p', {}, status(true), ` ${live.ai.name}`), about, live.ai.remote && button('Disconnect', () => { live.ai = null; live.research = null; state.servers = []; draw(); }));
+    const service = el('select', {}, el('option', { value: 'claude' }, 'Claude (Anthropic)'), el('option', { value: 'openai' }, 'OpenAI'));
+    const key = el('input', { type: 'password', autocomplete: 'off', maxLength: 500 }), model = el('input', { maxLength: 100, autocomplete: 'off', placeholder: 'The model name from your OpenAI account' });
+    const modelField = el('label', { className: 'ci-wide', hidden: true }, 'Model', model);
+    service.addEventListener('change', () => { modelField.hidden = service.value !== 'openai'; });
+    return card('AI model', el('p', {}, status(false)), about, el('div', { className: 'ci-row ci-form' }, el('label', {}, 'Service', service), el('label', { className: 'ci-wide' }, 'API key', key), modelField, button('Connect model', async () => {
+      if (!key.value.trim()) { key.focus(); throw Error('Enter the key'); }
+      if (service.value === 'openai' && !model.value.trim()) { model.focus(); throw Error('Enter the model name'); }
+      const ai = service.value === 'openai' ? Sources.openai(key.value.trim(), model.value.trim(), config.rules) : Sources.claude(key.value.trim(), config.rules);
+      await ai.test();
+      live.ai = ai; live.research = ai;
+      draw();
+    }, '')), muted('The key is held only while this page is open. A Claude Enterprise sign-in is not an API key; to use yours, open the Playbook helper below.'));
+  }
+
+  function toolsCard() {
+    if (!live.ai?.remote) return null;
+    const field = (label, hint, type = 'text') => el('label', { className: 'ci-wide' }, label, el('input', { type, placeholder: hint, maxLength: 2000, autocomplete: 'off' }));
+    const name = field('Name', 'crm'), url = field('MCP server address', 'https://mcp.example.com/mcp'), token = field('Access token, if it needs one', '', 'password'), tools = field('Tools it may use, separated by commas', 'search_accounts, get_opportunity');
+    const value = (node) => node.querySelector('input').value.trim();
+    return card('MCP tools', muted(`Lets ${live.ai.name} search your other systems through MCP servers on the internet. List only tools that read, because text it finds could try to misuse one that sends or changes things.`),
+      state.servers.map((s) => el('div', { className: 'ci-item ci-row' }, el('b', {}, s.name), muted(s.tools.join(', ')), el('span', { className: 'ci-space' }), button('Remove', () => { state.servers = state.servers.filter((x) => x !== s); draw(); }))),
+      el('div', { className: 'ci-row ci-form' }, name, url, tools, token, button('Add server', () => {
+        const server = { name: value(name), url: value(url), token: value(token), tools: value(tools).split(',').map((x) => x.trim()).filter(Boolean) };
+        if (!/^[a-zA-Z][\w-]{0,40}$/.test(server.name) || state.servers.some((s) => s.name === server.name)) throw Error('Give the server a short name of its own, using letters, numbers and dashes');
+        if (!URL.canParse(server.url) || new URL(server.url).protocol !== 'https:') throw Error('The address must start with https://');
+        if (!server.tools.length || !server.tools.every((t) => /^[\w.-]{1,128}$/.test(t))) throw Error('List the tools it may use, as named by the server');
+        state.servers.push(server);
+        draw();
+      })), state.servers.length ? button(`Pull from ${live.ai.name}`, () => gather(searcher()), '') : null, muted('Servers and tokens are held only while this page is open.'));
+  }
+
+  function helperCard() {
+    const mcp = JSON.stringify({ mcpServers: { playbook: { command: 'playbook', args: ['mcp'] } } });
+    const more = el('details', {}, el('summary', {}, 'Send findings from Claude, scripts or other tools'), el('ul', {},
+      el('li', {}, 'MCP, for Claude Desktop and similar apps. Add to its MCP settings: ', el('code', {}, mcp)),
+      el('li', {}, 'MCP, for Claude Code: ', el('code', {}, 'claude mcp add -s user playbook -- playbook mcp')),
+      el('li', {}, 'Command line: ', el('code', {}, 'playbook prompt'), ' prints the prompt, and ', el('code', {}, 'playbook add answer.json'), ' sends in the answer.'),
+      el('li', {}, 'API: ', link('https://github.com/punkrockquantum/Dinosaurs-Will-Die/blob/main/docs/SETUP.md#playbook-helper', 'see the setup guide'))), muted('Then ask, for example, “Use the playbook tools to update my accounts”. What it sends appears under Approvals.'));
+    if (!live.helper) return card('Playbook helper', el('p', {}, status(false)),
+      muted('A small program on your computer that connects your Claude Enterprise sign-in, your company’s AI service, and other tools to this page.'),
+      muted('If you have installed the Playbook, open “Playbook Helper” from your desktop or menu. It opens this page and connects by itself. It works in Chrome and Edge.'),
+      link(new URL('../', location.href).href, 'Get the installer'), more);
+    const chosen = new Set(settings.helperServers || []);
+    const names = state.helperServers;
+    return card('Playbook helper', el('p', {}, status(true), live.ai && !live.ai.remote ? ` Using: ${live.ai.name}` : ''),
+      live.ai && !live.ai.remote && [el('b', {}, 'What Claude may search'),
+        names === null ? muted('Looking for the connections set up in Claude...') : !names.length ? muted('No connections are set up in Claude on this computer. Add them in Claude, such as Microsoft 365, then open the helper again.') : [
+          muted('Claude can use every tool on a connection you tick, including any that send or change things. Tick only ones you trust it with.'),
+          names.map((n) => { const box = el('input', { type: 'checkbox', checked: chosen.has(n), on: { change: () => { if (box.checked) chosen.add(n); else chosen.delete(n); saveSettings({ helperServers: [...chosen] }); dirty = false; draw(); } } }); return el('label', { className: 'ci-check' }, box, n); })],
+        searcher() && el('div', { className: 'ci-row' }, button(`Pull from ${live.ai.name}`, () => gather(searcher()), ''))],
+      more, button('Disconnect helper', () => { dropHelper(); draw(); }));
   }
 
   function connections() {
@@ -689,17 +945,9 @@
     return [head,
       state.notes.length ? card('From the last refresh', state.notes.map((n) => muted(n))) : null,
       el('label', { className: 'ci-check' }, auto, 'Refresh connected accounts every 5 minutes while this page is open'),
+      config.rules && copilotCard(),
       microsoftCard(),
-      config.mode === 'browser' && keyCard('Clari', 'clari', 'Reads the opportunities whose IDs are set on each account. Set them under Edit details.', async (key) => {
-        live.clari = Sources.clari(key);
-        if (![...state.records.values()].some((r) => r.data.account.clari_opportunities.length)) toast('Connected. Add Clari opportunity IDs to an account to read them.');
-        else syncAll();
-      }),
-      config.mode === 'browser' && keyCard('Claude', 'claude', 'Researches companies on the web, finds facts in your messages and suggests actions. This sends the text of matching messages to Anthropic, so check your company allows it. Without it, messages are only searched for key phrases.', async (key) => {
-        const claude = Sources.claude(key, config.rules);
-        await claude.test();
-        live.claude = claude; live.research = claude;
-      }),
+      ...(config.mode === 'browser' ? [keyCard(), modelCard(), toolsCard(), helperCard()] : []),
       isLocal() && card('Spreadsheets', muted('Import .xlsx or .csv exports from Salesforce, Clari or your own reports. A file with an Account column can add all your accounts at once.'), button('Import accounts', () => pickFile(importAccounts))),
       isLocal() && card('This workspace', muted('Your accounts are saved in this browser on this computer. They are not encrypted, are not shared, and are lost if you clear your browsing data. Use SharePoint for confidential or team data.'),
         el('div', { className: 'ci-row' }, button('Download a backup', save), button('Restore a backup', () => restore.click()), restore, button('Delete this workspace', () => {
@@ -718,6 +966,7 @@
     live.ms = ms;
     state.microsoft = account ? account.toLowerCase() : '';
     try { await ms.token(Sources.MAIL); live.office365 = Sources.office365(ms); } catch { live.office365 = null; }
+    if (config.rules) try { await ms.token(Sources.COPILOT); live.copilot = Sources.copilot(ms, config.rules); } catch { live.copilot = null; }
   }
 
   async function boot() {
@@ -725,7 +974,7 @@
       const role = { superuser: 'SuperUser', contributor: 'Contributor', viewer: 'Viewer' }[sessionStorage.getItem(PREFIX + 'role')];
       if (!role) { welcome(); return; }
       const sample = Sources.sample(config.sample);
-      Object.assign(live, { office365: sample.office365, clari: sample.clari, research: sample.research });
+      Object.assign(live, { office365: sample.office365, clari: sample.clari, research: sample.research, copilot: sample.copilot });
       store = Sources.browserStore(sessionStorage, PREFIX + 'sample:', sample.records);
       store.sample = true;
       await enter(store.enter({ name: 'you@sample.example', role }));
@@ -761,6 +1010,13 @@
       const response = await fetch('connected/config.json', { cache: 'no-store' });
       if (!response.ok) throw Error('The site settings are missing.');
       config = await response.json();
+      const passed = config.mode === 'browser' && location.hash.match(/^#helper=([\w-]{20,100})$/);
+      if (passed) {
+        // Sent by the helper when it opens this page. Taken out of the address so it is not kept in the history.
+        sessionStorage.setItem(PREFIX + 'helper', passed[1]);
+        history.replaceState(null, '', location.pathname);
+        if (!settings.mode || settings.mode === 'sample') saveSettings({ mode: 'local' });
+      }
       await boot();
     } catch (e) { login(e.message || 'Sign-in could not start. Reload to try again.'); }
   })();

@@ -50,15 +50,20 @@
 
         $shell = New-Object -ComObject WScript.Shell
         foreach ($folder in 'Desktop', 'Programs') {
-            $link = $shell.CreateShortcut((Join-Path ([Environment]::GetFolderPath($folder)) 'Account Playbook.lnk'))
-            $link.TargetPath = $app
-            $link.Arguments = 'demo --open'
-            $link.WorkingDirectory = $env:USERPROFILE
-            $link.Description = 'Account Playbook (sample data)'
-            $link.Save()
+            foreach ($item in @(
+                @('Account Playbook', 'demo --open', 'Account Playbook (sample data)'),
+                @('Playbook Helper', 'helper', 'Connects Claude and other tools to the Playbook in your browser'))) {
+                $link = $shell.CreateShortcut((Join-Path ([Environment]::GetFolderPath($folder)) "$($item[0]).lnk"))
+                $link.TargetPath = $app
+                $link.Arguments = $item[1]
+                $link.WorkingDirectory = $env:USERPROFILE
+                $link.Description = $item[2]
+                $link.Save()
+            }
         }
         Write-Host ''
         Write-Host 'Done. Open "Account Playbook" from your desktop or Start menu at any time.' -ForegroundColor Green
+        Write-Host '"Playbook Helper" connects Claude and other tools to the Playbook in your browser.'
         if (-not $env:PLAYBOOK_UNATTENDED) { Start-Process $app 'demo --open' -WorkingDirectory $env:USERPROFILE }
     } finally {
         Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue

@@ -12,7 +12,8 @@ from .actions import ADVISE
 from .config import Settings
 from .connectors.excel import COLUMNS, SENIOR, TYPES
 from .demo import browser_sample
-from .extract import EXTRACT, RESEARCH
+from .extract import CONTEXT, EXTRACT, GATHER, RESEARCH
+from .helper import PORT as HELPER_PORT
 from .llm import DEFAULT_CLAUDE
 
 WEB = Path(__file__).parent / "web"
@@ -72,7 +73,9 @@ def build_browser_workspace(out: Path) -> None:
     """The version that needs no install or setup: sample data, or a workspace the visitor connects themselves."""
     rules = {
         "columns": COLUMNS, "types": TYPES, "senior": SENIOR.pattern,
-        "extract": EXTRACT, "research": RESEARCH, "advise": ADVISE, "model": DEFAULT_CLAUDE,
+        "extract": EXTRACT, "research": RESEARCH, "advise": ADVISE, "context": CONTEXT, "gather": GATHER,
+        "model": DEFAULT_CLAUDE,
     }  # fmt: skip
     config = {"mode": "browser", "rules": rules, "sample": browser_sample(date.today())}
-    _write_assets(out, config, " https://api.clari.com https://api.anthropic.com")
+    hosts = f" https://api.clari.com https://api.anthropic.com https://api.openai.com http://127.0.0.1:{HELPER_PORT}"
+    _write_assets(out, config, hosts)

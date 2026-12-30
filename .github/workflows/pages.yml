@@ -45,6 +45,7 @@ jobs:
           if [ "$RUNNER_OS" = Windows ]; then
             (cd site && cmd.exe //c Install-Playbook.cmd)
             test -f "$(cygpath "$USERPROFILE")/Desktop/Account Playbook.lnk"
+            test -f "$(cygpath "$USERPROFILE")/Desktop/Playbook Helper.lnk"
           else
             [ "$RUNNER_OS" = macOS ] && system=Mac || system=Linux
             curl -fsSO "http://127.0.0.1:8123/Install-Playbook-$system.zip"

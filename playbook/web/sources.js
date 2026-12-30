@@ -1,12 +1,14 @@
 /* Where data is kept and where it comes from. No screen code.
-   Keys for Clari and Claude stay in this page's memory: they are never saved, and go only to the service they belong to. */
+   Keys for Clari and AI models stay in this page's memory: they are never saved, and go only to the service they belong to. */
 (function () {
   'use strict';
 
-  const { pullOffice365Graph, clariFacts, factsFromMessages, factsFromResearch, actionsFromModel, parseItems, parseCsv, newId, addDays } = window.PlaybookLogic;
+  const { pullOffice365Graph, clariFacts, factsFromMessages, factsFromResearch, actionsFromModel, parseItems, contextPrompt, answerItems, parseCsv, newId, addDays } = window.PlaybookLogic;
   const today = () => new Date().toISOString().slice(0, 10);
   const MAIL = ['Mail.Read', 'Chat.Read', 'Calendars.Read'];
   const PROFILE = ['User.Read'];
+  // Microsoft requires every one of these before it lets an app ask Copilot anything.
+  const COPILOT = ['Sites.Read.All', 'Mail.Read', 'People.Read.All', 'OnlineMeetingTranscript.Read.All', 'Chat.Read', 'ChannelMessage.Read.All', 'ExternalItem.Read.All'];
 
   class StoreError extends Error { constructor(message, status) { super(message); this.status = status; } }
   const explain = (status) => ({
@@ -90,7 +92,7 @@
       }
     };
     const call = async (scopes, path, options = {}, retry = true) => {
-      const response = await fetch(path.startsWith(GRAPH + '/') ? path : GRAPH + path, {
+      const response = await fetch(path.startsWith('https://graph.microsoft.com/') ? path : GRAPH + path, {
         ...options, headers: { ...options.headers, Authorization: 'Bearer ' + (await token(scopes)) },
       });
       const wait = Number(response.headers.get('Retry-After')) || 5;
@@ -122,7 +124,7 @@
       },
       // Both leave the page and come back, so nothing after them runs.
       signIn: async (scopes) => { await app.loginRedirect({ scopes }); return new Promise(() => {}); },
-      allowMail: async () => { await app.acquireTokenRedirect({ scopes: MAIL }); return new Promise(() => {}); },
+      allow: async (scopes) => { await app.acquireTokenRedirect({ scopes }); return new Promise(() => {}); },
       signOut: () => app.logoutRedirect({ account: app.getActiveAccount() }),
       /** Reads for one refresh. Chats and calendar are the same for every account, so they are fetched once. */
       reader() {
@@ -209,47 +211,147 @@
     };
   }
 
-  // ---- Claude ----
+  // ---- Copilot ----
 
-  function claude(key, rules) {
-    const headers = { 'x-api-key': key, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' };
-    const check = (response) => {
-      if (response.status === 401) throw new StoreError('Claude did not accept the key.', 401);
-      if (!response.ok) throw new StoreError(`Claude returned error ${response.status}`, response.status);
-      return response;
-    };
-    const send = async (system, prompt, tools) => {
-      const first = { role: 'user', content: prompt };
-      const blocks = [];
-      for (let turn = 0; turn < 4; turn += 1) {
-        const response = check(await fetch('https://api.anthropic.com/v1/messages', {
-          method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ model: rules.model, max_tokens: 8000, system, messages: blocks.length ? [first, { role: 'assistant', content: blocks }] : [first], ...(tools ? { tools } : {}) }),
-        }));
-        const reply = await response.json();
-        blocks.push(...reply.content);
-        if (reply.stop_reason === 'max_tokens') throw Error('Claude’s answer was cut off.');
-        if (reply.stop_reason !== 'pause_turn') return blocks;
+  /** Asks Microsoft 365 Copilot directly. Needs a Copilot licence and the COPILOT permissions. */
+  function copilot(ms, rules) {
+    const post = async (path, body) => {
+      try {
+        return await (await ms.call(COPILOT, 'https://graph.microsoft.com/beta/copilot/conversations' + path, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+        })).json();
+      } catch (e) {
+        if (e.status === 403) throw new StoreError('Microsoft refused. Direct access needs a Microsoft 365 Copilot licence and approval from IT.', 403);
+        if (e.status === 502 || e.status === 504) throw new StoreError('Copilot took too long to answer.', e.status);
+        throw e;
       }
-      throw Error('The search did not finish.');
     };
-    const text = (blocks) => blocks.filter((b) => b.type === 'text').map((b) => b.text).join('');
-    const ask = async (system, prompt) => parseItems(text(await send(system, prompt)));
     return {
-      test: async () => { check(await fetch('https://api.anthropic.com/v1/models?limit=1', { headers })); },
-      extract: (account, messages) => factsFromMessages(ask, rules.extract, account, messages),
+      name: 'Copilot', system: 'copilot',
+      async gather(names, known) {
+        const { id } = await post('', {});
+        const say = async (text) => (await post(`/${encodeURIComponent(id)}/chat`, {
+          message: { text }, locationHint: { timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC' }, contextualResources: { webContext: { isWebEnabled: false } },
+        })).messages.at(-1);
+        const cited = [];
+        const read = (reply) => {
+          cited.push(...(reply.attributions || []).filter((a) => /^https:\/\//.test(a.seeMoreWebUrl || '')).map((a) => ({ name: a.providerDisplayName, url: a.seeMoreWebUrl })));
+          return answerItems(reply.text);
+        };
+        const first = await say(contextPrompt(rules.context, names, known));
+        let items;
+        try { items = read(first); } catch {
+          try { items = read(await say('Send that again as only a complete JSON array, with at most 20 objects and no other text.')); } catch (e) {
+            throw e instanceof StoreError ? e : Error('Copilot did not answer in the format the Playbook needs. Try again.');
+          }
+        }
+        return { items, citations: cited };
+      },
+    };
+  }
+  // Microsoft does not document this address. It fills in the prompt but does not press Send.
+  const copilotLink = (prompt) => 'https://m365.cloud.microsoft/chat/?auth=2&q=' + encodeURIComponent(prompt);
+
+  // ---- AI models ----
+
+  /** What every model can do. `answer(task, prompt, servers)` returns { items, urls }; `urls` is null if the model does not report them. */
+  function assistant(answer) {
+    const ask = async (task, prompt) => (await answer(task, prompt)).items;
+    return {
+      system: 'assistant',
+      extract: (account, messages) => factsFromMessages(ask, 'extract', account, messages),
       async research(account) {
         const where = (account.domains || [])[0] ? ` (website ${account.domains[0]})` : '';
-        const blocks = await send(rules.research, `Company: ${JSON.stringify(account.name)}${where}\nToday: ${today()}`, [{ type: 'web_search_20250305', name: 'web_search', max_uses: 5 }]);
-        const urls = new Set(blocks.filter((b) => b.type === 'web_search_tool_result' && Array.isArray(b.content)).flatMap((b) => b.content.map((r) => r.url)));
-        const { facts, dropped } = factsFromResearch(parseItems(text(blocks)), urls);
-        return { facts, notes: dropped ? [`Discarded ${dropped} findings without a page from the search`] : [] };
+        const { items, urls } = await answer('research', `Company: ${JSON.stringify(account.name)}${where}\nToday: ${today()}`);
+        const { facts, dropped } = factsFromResearch(items, urls && new Set(urls));
+        return { facts, notes: [dropped && `Discarded ${dropped} findings without a page from the search`, !urls && 'The links could not be checked against the search'].filter(Boolean) };
       },
       async actions(record) {
         const facts = record.facts.map(({ excerpt, source, ...rest }) => rest);
         const data = { account: record.account.name, today: today(), facts, existing_actions: record.actions.map((a) => a.title) };
-        return actionsFromModel(await ask(rules.advise, JSON.stringify(data)), record, today());
+        return actionsFromModel(await ask('advise', JSON.stringify(data)), record, today());
       },
+    };
+  }
+
+  const check = (name, response) => {
+    if (response.status === 401) throw new StoreError(`${name} did not accept the key.`, 401);
+    if (response.status === 404) throw new StoreError(`${name} does not have that model.`, 404);
+    if (!response.ok) throw new StoreError(`${name} returned error ${response.status}`, response.status);
+    return response;
+  };
+  /** `servers` are remote MCP servers: [{ name, url, token, tools }]. Only the named tools can be used. */
+  const withServers = (model, rules, context) => ({ name: model.name, gather: async (names, known, servers) => ({ items: (await model.answer('gather', contextPrompt(rules.context, names, known), servers)).items }), test: model.test, remote: true, ...assistant(model.answer), ...context });
+
+  function claude(key, rules) {
+    const headers = { 'x-api-key': key, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' };
+    const verify = async (response) => {
+      if (response.status === 401 && /CORS/.test(await response.clone().text())) throw new StoreError('Your organisation does not allow Claude to be used from a web page. Use the Playbook helper below instead.', 401);
+      return check('Claude', response);
+    };
+    const answer = async (task, prompt, servers = []) => {
+      const tools = task === 'research' ? [{ type: 'web_search_20250305', name: 'web_search', max_uses: 5 }]
+        : servers.map((s) => ({ type: 'mcp_toolset', mcp_server_name: s.name, default_config: { enabled: false }, configs: Object.fromEntries(s.tools.map((t) => [t, { enabled: true }])) }));
+      const first = { role: 'user', content: prompt };
+      const blocks = [];
+      for (let turn = 0; turn < 6; turn += 1) {
+        const response = await verify(await fetch('https://api.anthropic.com/v1/messages', {
+          method: 'POST', headers: { ...headers, 'Content-Type': 'application/json', ...(servers.length ? { 'anthropic-beta': 'mcp-client-2025-11-20' } : {}) },
+          body: JSON.stringify({
+            model: rules.model, max_tokens: task === 'gather' ? 16000 : 8000, system: rules[task], messages: blocks.length ? [first, { role: 'assistant', content: blocks }] : [first],
+            ...(tools.length ? { tools } : {}), ...(servers.length ? { mcp_servers: servers.map((s) => ({ type: 'url', name: s.name, url: s.url, ...(s.token ? { authorization_token: s.token } : {}) })) } : {}),
+          }),
+        }));
+        const reply = await response.json();
+        blocks.push(...reply.content);
+        if (reply.stop_reason === 'max_tokens') throw Error('Claude’s answer was cut off.');
+        if (reply.stop_reason !== 'pause_turn') {
+          return {
+            items: parseItems(blocks.filter((b) => b.type === 'text').map((b) => b.text).join('')),
+            urls: blocks.filter((b) => b.type === 'web_search_tool_result' && Array.isArray(b.content)).flatMap((b) => b.content.map((r) => r.url)),
+          };
+        }
+      }
+      throw Error('The search did not finish.');
+    };
+    return withServers({ name: 'Claude', answer, test: async () => { await verify(await fetch('https://api.anthropic.com/v1/models?limit=1', { headers })); } }, rules);
+  }
+
+  function openai(key, model, rules) {
+    const headers = { Authorization: `Bearer ${key}` };
+    const answer = async (task, prompt, servers = []) => {
+      const tools = task === 'research' ? [{ type: 'web_search' }]
+        : servers.map((s) => ({ type: 'mcp', server_label: s.name, server_url: s.url, allowed_tools: s.tools, require_approval: 'never', ...(s.token ? { authorization: s.token } : {}) }));
+      const reply = await check('OpenAI', await fetch('https://api.openai.com/v1/responses', {
+        method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model, store: false, instructions: rules[task], input: prompt, ...(tools.length ? { tools } : {}), ...(task === 'research' ? { include: ['web_search_call.action.sources'] } : {}) }),
+      })).json();
+      if (reply.status === 'incomplete') throw Error('The answer from OpenAI was cut off.');
+      const parts = (reply.output || []).filter((o) => o.type === 'message').flatMap((o) => o.content || []);
+      const cited = parts.flatMap((p) => p.annotations || []).filter((a) => a.type === 'url_citation');
+      const seen = (reply.output || []).filter((o) => o.type === 'web_search_call').flatMap((o) => (o.action && o.action.sources) || []);
+      return { items: parseItems(parts.map((p) => p.text || '').join('')), urls: [...cited, ...seen].map((x) => x.url) };
+    };
+    return withServers({ name: 'OpenAI', answer, test: async () => { await check('OpenAI', await fetch('https://api.openai.com/v1/models/' + encodeURIComponent(model), { headers })); } }, rules);
+  }
+
+  // ---- The Playbook helper on this computer (playbook/helper.py) ----
+
+  function helper(token, rules) {
+    const call = async (path, method = 'GET', body = undefined) => {
+      let response;
+      try {
+        response = await fetch('http://127.0.0.1:47341/' + path, { method, headers: { Authorization: `Bearer ${token}`, ...(body ? { 'Content-Type': 'application/json' } : {}) }, body: body && JSON.stringify(body) });
+      } catch { throw new StoreError('The Playbook helper is not answering. Check it is open, use Chrome or Edge, and allow this page to reach apps on your device.', 0); }
+      const reply = await response.json().catch(() => ({}));
+      if (!response.ok) throw new StoreError(typeof reply.detail === 'string' ? reply.detail : `The helper returned error ${response.status}`, response.status);
+      return reply;
+    };
+    const answer = (task, prompt, servers = []) => call('ask', 'POST', { task, prompt, servers });
+    return {
+      status: () => call('status'), servers: () => call('servers'), accounts: (names) => call('accounts', 'PUT', names),
+      inbox: () => call('inbox'), done: (id) => call('inbox/' + id, 'DELETE'),
+      model: (name) => withServers({ name, answer }, rules, { remote: false }),
     };
   }
 
@@ -263,6 +365,7 @@
       records: fresh(data.records),
       office365: { pull: async ({ name }) => ({ messages: fresh(data.messages, name), facts: [], notes: ['Sample messages; no real mailbox was read'] }) },
       clari: { pull: async ({ name }) => ({ facts: pulled(data.clari, name), notes: ['Sample opportunity; Clari was not contacted'] }) },
+      copilot: { name: 'Copilot', system: 'copilot', gather: async (names) => ({ items: names.flatMap((name) => fresh(data.copilot, name)) }) },
       research: { research: async ({ name }) => ({ facts: pulled(data.research, name), notes: ['Sample findings; no search was made'] }) },
     };
   }
@@ -346,5 +449,5 @@
     catch (e) { if (e instanceof StoreError) throw e; throw Error('This is not a readable .xlsx or .csv file.'); }
   }
 
-  window.PlaybookSources = { MAIL, PROFILE, StoreError, browserStore, serverStore, sharePointStore, microsoft, office365, clari, claude, sample, readSheets };
+  window.PlaybookSources = { MAIL, PROFILE, COPILOT, StoreError, browserStore, serverStore, sharePointStore, microsoft, office365, clari, copilot, copilotLink, claude, openai, helper, sample, readSheets };
 })();

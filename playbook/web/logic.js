@@ -81,7 +81,7 @@
   }
 
   const FRESH_DAYS = { person: 365, opportunity: 60, risk: 60, interaction: 120, commitment: 180, metric: 90, profile: 730, news: 180 };
-  const TRUST = { clari: 4, manual: 3, excel: 3, calendar: 3, outlook: 2, teams: 2, web: 1 };
+  const TRUST = { clari: 4, manual: 3, excel: 3, calendar: 3, outlook: 2, teams: 2, web: 1, copilot: 1, assistant: 1 };
   const KEYWORD_RULES = [
     [/\brenew(al|ing)?\b/i, 'commitment', 'renewal', null],
     [/\b(delay|slip|late|outage|escalat\w+|concern\w*|unhappy|frustrated)\b/i, 'risk', 'delivery concern', -0.6],
@@ -111,6 +111,8 @@
     .map((b) => b.toString(16).padStart(2, '0')).join('').slice(0, 24);
   /** The same marks as models.py and worker.py, so the browser and the worker recognise each other's items. */
   const factMark = (f) => digest([f.kind, f.key, (f.value || '').trim().toLowerCase(), f.source.url || f.source.label].join('|'));
+  /** Assistants word the same thing differently each time, so their items are recognised by subject and date. */
+  const contextMark = (f) => digest(['context', f.kind, f.key, f.observed_on || ''].join('|'));
   const actionMark = (a) => digest(`action|${a.title.toLowerCase()}`);
   // Microsoft reads a plus sign in a search as a plus sign, not as a space.
   const query = (values) => new URLSearchParams(values).toString().replace(/\+/g, '%20');
@@ -157,6 +159,10 @@
       else add('replaces', 'info', `Replaces the approved value "${current.value}".`);
     }
     if (fact.source.system === 'web') add('public_source', 'info', 'Public web information. Open the link before approving.');
+    if (['copilot', 'assistant'].includes(fact.source.system)) {
+      if (fact.source.url) add('assistant_source', 'info', 'Found by an AI assistant. Open the link before approving.');
+      else add('assistant_source', 'warn', 'Found by an AI assistant, which gave no link to check.');
+    }
     return flags;
   }
 
@@ -333,9 +339,37 @@
     const facts = [];
     for (const raw of items) {
       const url = String(raw.url || '');
-      if (!url.startsWith('https://') || !urls.has(url)) continue;
+      if (!url.startsWith('https://') || (urls && !urls.has(url))) continue;
       const fact = makeFact(raw, { system: 'web', label: String(raw.source || 'Web').slice(0, 300), url }, isoDate(raw.published));
       if (fact) facts.push(fact);
+    }
+    return { facts, dropped: items.length - facts.length };
+  }
+
+  /** The same prompt as context_prompt in extract.py. `known` stops an assistant renaming what is already recorded. */
+  function contextPrompt(template, names, known = []) {
+    const scope = !names.length ? 'every customer account I work with'
+      : names.length === 1 ? `the customer account ${JSON.stringify(names[0])}` : `these customer accounts: ${JSON.stringify(names)}`;
+    return template.replace('{scope}', () => scope)
+      + (known.length ? `\nAlready recorded, so use the same kind and key if you mention it again: ${JSON.stringify(known.slice(0, 60))}` : '');
+  }
+
+  /** Copilot marks up names and adds footnote numbers, which are not part of the answer. */
+  const answerItems = (text) => parseItems(String(text).replace(/<\/?[A-Z][A-Za-z]*>/g, '').replace(/\[\^\d+\^\]/g, ''));
+
+  /** Turns an assistant's answer into facts by account. When the assistant reports its citations
+      ([{ name, url }]), only a link found there is kept, so a made-up link never looks like evidence. */
+  function contextFacts(items, system, name, citations = null) {
+    const facts = [];
+    for (const raw of items) {
+      const title = String(raw.source || '').trim();
+      let url = (String(raw.url || '').match(/https:\/\/[^\s)>\]"]+/) || [''])[0];
+      if (citations) {
+        const same = (c) => c.url === url || (squash(title).length >= 4 && squash(c.name) === squash(title));
+        url = (citations.find(same) || { url: '' }).url;
+      }
+      const fact = makeFact(raw, { system, label: (title ? `${name}, from ${title}` : name).slice(0, 300), url }, isoDate(raw.date));
+      if (fact) facts.push({ account: String(raw.account || '').trim().slice(0, 200), fact: { ...fact, owner: typeof raw.owner === 'string' ? raw.owner.trim().slice(0, 120) : '' } });
     }
     return { facts, dropped: items.length - facts.length };
   }
@@ -497,7 +531,7 @@
 
   const api = {
     score, decide, mentionedIn, factsByKeyword, checkFact, advise, ruleActions, pullOffice365Graph, factMark,
-    actionMark, factsFromMessages, factsFromResearch, actionsFromModel, parseItems, clariFacts, sheetFacts,
+    actionMark, contextMark, contextPrompt, contextFacts, answerItems, factsFromMessages, factsFromResearch, actionsFromModel, parseItems, clariFacts, sheetFacts,
     parseCsv, opportunities, findLinks, linkWarning, placesOf, newId, addDays, isoDate, days, PARTS, FRESH_DAYS,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else window.PlaybookLogic = api;

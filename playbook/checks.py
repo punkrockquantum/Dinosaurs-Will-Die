@@ -12,7 +12,17 @@ FRESH_DAYS = {
     "person": 365, "opportunity": 60, "risk": 60, "interaction": 120,
     "commitment": 180, "metric": 90, "profile": 730, "news": 180,
 }  # fmt: skip
-TRUST = {"clari": 4, "manual": 3, "excel": 3, "calendar": 3, "outlook": 2, "teams": 2, "web": 1}
+TRUST = {
+    "clari": 4,
+    "manual": 3,
+    "excel": 3,
+    "calendar": 3,
+    "outlook": 2,
+    "teams": 2,
+    "web": 1,
+    "copilot": 1,
+    "assistant": 1,
+}
 
 
 def is_stale(fact: Fact, today: date) -> bool:
@@ -63,6 +73,11 @@ def check_fact(
             add("replaces", "info", f'Replaces the approved value "{current.value}".')
     if fact.source.system == "web":
         add("public_source", "info", "Public web information. Open the link before approving.")
+    if fact.source.system in ("copilot", "assistant"):
+        if fact.source.url:
+            add("assistant_source", "info", "Found by an AI assistant. Open the link before approving.")
+        else:
+            add("assistant_source", "warn", "Found by an AI assistant, which gave no link to check.")
     return flags
 
 

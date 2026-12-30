@@ -32,6 +32,79 @@ To let people connect Outlook, Teams chats and calendar in the browser workspace
 Without SharePoint, each person's workspace is saved unencrypted in their own browser. To share it,
 follow step 2 below as well, add `Sites.Selected`, and enter the site address under **Connections**.
 
+### One-click Copilot
+
+**Pull from Copilot** works without this section by opening Copilot with the prompt filled in. To let
+the page ask Copilot directly:
+
+1. Add these delegated Microsoft Graph permissions to the same app registration, and grant
+   administrator consent. Microsoft's Copilot Chat API refuses requests unless all seven are present:
+   `Sites.Read.All`, `Mail.Read`, `People.Read.All`, `OnlineMeetingTranscript.Read.All`, `Chat.Read`,
+   `ChannelMessage.Read.All`, `ExternalItem.Read.All`.
+2. Give each user a Microsoft 365 Copilot licence.
+3. Each user clicks **Turn on one-click access** under **Connections**.
+
+Points for your security review:
+
+- These permissions are broad. They are delegated and read-only, so Copilot sees only what that person
+  can already open, but the page's sign-in token carries the same reach.
+- The API is under Microsoft's `/beta` address. Microsoft can change it and does not support it for
+  production use. If Microsoft refuses a request, the page falls back to opening Copilot.
+- The page turns off Copilot's web search for these requests, and keeps only links that Copilot cited.
+
+## Playbook Helper
+
+A web page cannot use a Claude Enterprise sign-in, and some organisations' Claude keys are blocked in
+browsers. The helper is a small program on the user's computer that bridges the two. The installer adds
+a **Playbook Helper** shortcut; `playbook helper` does the same. It opens the browser workspace
+already connected. Use Chrome or Edge, and allow the page to reach apps on your device if asked.
+
+It uses the first of these it finds:
+
+1. The model set by `PLAYBOOK_PROVIDER` and the other settings in [step 4](#4-run-the-worker), such as
+   a company AI service with `openai-compatible`.
+2. The `claude` command, with whichever account is signed in, including Claude Enterprise.
+3. `ANTHROPIC_API_KEY`.
+
+With the `claude` command, **Connections** lists the connections already set up in Claude. Tick the ones
+it may search. Claude can use every tool on a ticked connection, including any that send or change
+things; everything else is blocked.
+
+### Send findings from other tools
+
+Everything sent this way waits under **Approvals**. The page collects it while the helper is running.
+
+**MCP.** For Claude Code, run `claude mcp add -s user playbook -- playbook mcp`. For Claude Desktop and
+similar apps, add this to the MCP settings, using the full path to `playbook` if the app cannot find it:
+
+```json
+{ "mcpServers": { "playbook": { "command": "playbook", "args": ["mcp"] } } }
+```
+
+Then ask, for example, "Use the playbook tools to update my accounts".
+
+**Command line.** Give any assistant the prompt, then send in its answer:
+
+```bash
+playbook prompt "Example Company" > prompt.txt
+playbook add answer.json --source "My assistant"
+```
+
+**API.** With the helper running, on the same computer:
+
+```bash
+curl http://127.0.0.1:47341/inbox \
+  -H "Authorization: Bearer $(cat ~/.account-playbook/helper/token)" \
+  -H "Content-Type: application/json" \
+  -d '{"source": "My script", "items": [{"account": "Example Company", "kind": "risk",
+       "key": "power-delay", "title": "Power delay", "value": "Utility date moved to June",
+       "date": "2026-12-01", "source": "Weekly call", "url": null}]}'
+```
+
+The helper answers only programs on that computer that have the token, and web requests only from the
+Playbook page. Treat the token like a password. To replace it, close the helper, delete the file, and
+open the helper again.
+
 The rest of this guide sets up the shared dashboard at `/app/`.
 
 ## 1. Register the app in Entra ID
@@ -118,7 +191,8 @@ stay with the person who asked.
 
 ## What is stored
 
-Messages are read into memory and sent to the model you choose. Only the extracted fact, an excerpt
+Messages are read into memory and sent to the model you choose. Copilot reads messages inside Microsoft 365
+and returns only its answer. Only the extracted fact, an excerpt
 of up to 300 characters, the date and a link to the original are saved. Items marked private,
 personal or confidential in Outlook are skipped. Uploaded workbooks are deleted after import.
 Get your security team's approval for the model provider before connecting real mailboxes.

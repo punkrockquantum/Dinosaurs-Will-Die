@@ -8,10 +8,11 @@ import uuid
 from datetime import UTC, date, datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 FactKind = Literal["person", "opportunity", "risk", "interaction", "commitment", "metric", "profile", "news"]
-SourceSystem = Literal["outlook", "teams", "calendar", "excel", "clari", "web", "manual"]
+SourceSystem = Literal["outlook", "teams", "calendar", "excel", "clari", "web", "manual", "copilot", "assistant"]
+DateOrNone = date | None  # `date` is also a field name below.
 MAX_EXCERPT = 300
 
 
@@ -72,6 +73,29 @@ class Fact(BaseModel):
     def fingerprint(self) -> str:
         raw = "|".join([self.kind, self.key, self.value.strip().lower(), self.source.url or self.source.label])
         return hashlib.sha256(raw.encode()).hexdigest()[:24]
+
+
+class Finding(BaseModel):
+    """What an AI assistant sends in: one fact and where it came from."""
+
+    account: str = Field(min_length=1, max_length=200, description="The customer's name")
+    kind: FactKind
+    key: str = Field(min_length=1, max_length=120, description="A short stable name for the subject")
+    title: str = Field(min_length=1, max_length=200)
+    value: str = Field(default="", max_length=500, description="The current state in one short sentence")
+    date: DateOrNone = Field(default=None, description="YYYY-MM-DD of the source")
+    due: DateOrNone = None
+    owner: str = Field(default="", max_length=120)
+    severity: Literal["High", "Medium", "Low"] | None = None
+    sentiment: float | None = Field(default=None, ge=-1, le=1)
+    senior: bool = False
+    source: str = Field(default="", max_length=250, description="Title of the email, chat, meeting or file")
+    url: str = Field(default="", max_length=2000, description="https link to the source")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _blanks_are_missing(cls, value: Any) -> Any:
+        return {k: v for k, v in value.items() if v is not None and v != ""} if isinstance(value, dict) else value
 
 
 class Action(BaseModel):
