@@ -15,11 +15,33 @@ log = logging.getLogger("playbook")
 
 
 def _demo(args: argparse.Namespace, settings: Settings) -> None:
+    import socket
+    import threading
+    import webbrowser
+
+    import httpx
     import uvicorn
 
     from .server import create_app
 
-    log.info("Demo with sample data: http://127.0.0.1:%s", args.port)
+    url = f"http://127.0.0.1:{args.port}"
+    with socket.socket() as probe:
+        busy = probe.connect_ex(("127.0.0.1", args.port)) == 0
+    if busy:
+        try:
+            ours = httpx.get(f"{url}/connected/config.json", timeout=3).json() == {"mode": "demo"}
+        except (httpx.HTTPError, ValueError):
+            ours = False
+        if not ours:
+            raise SystemExit(f"Another program is using port {args.port}. Close it, or choose another with --port.")
+        log.info("The Playbook is already running at %s", url)
+        if args.open:
+            webbrowser.open(url)
+        return
+    log.info("The Playbook is running with sample data at %s", url)
+    log.info("Keep this window open while you work. Close it, or press Ctrl+C, to quit.")
+    if args.open:
+        threading.Timer(1.5, webbrowser.open, [url]).start()
     uvicorn.run(create_app(args.data, settings, args.port), host="127.0.0.1", port=args.port, log_level="warning")
 
 
@@ -72,7 +94,8 @@ def main() -> None:
 
     demo = commands.add_parser("demo", help="run the full tool on this computer with sample data")
     demo.add_argument("--port", type=int, default=47331)
-    demo.add_argument("--data", type=Path, default=Path(".playbook-data"))
+    demo.add_argument("--data", type=Path, default=Path.home() / ".account-playbook" / "demo")
+    demo.add_argument("--open", action="store_true", help="open the page in your browser")
     demo.set_defaults(run=_demo)
 
     worker = commands.add_parser("worker", help="run the jobs you start from the hosted dashboard")

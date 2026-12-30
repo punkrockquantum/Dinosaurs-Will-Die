@@ -41,7 +41,19 @@ The repository contains only the blank template and made-up sample data.
 - **Account plans:** generates PowerPoint (`.pptx`) and Word (`.docx`) account planning documents
   from approved data only.
 
-## Quick start: connected demo
+## Install
+
+Use the install page: **https://punkrockquantum.github.io/Dinosaurs-Will-Die/**
+
+On Windows, download and open one file. On a Mac or Linux, paste one command. Both install
+[uv](https://docs.astral.sh/uv/) if it is missing, then the Playbook, a shortcut, and start it with
+sample data. No administrator rights are needed. The Windows installer is not code-signed, so
+Windows may warn first.
+
+To update, install again. To remove it, run `uv tool uninstall account-playbook` and delete the
+shortcut.
+
+## Quick start: connected demo from this repository
 
 Requires [uv](https://docs.astral.sh/uv/). No Microsoft, Clari, or AI accounts are needed — the
 demo runs locally with sample data and a simulated sign-in.
@@ -52,7 +64,8 @@ uv run playbook demo
 
 Open `http://127.0.0.1:47331` and pick a role (`Super-user`, `Contributor`, or `Viewer`). Open an
 account, run **Research the company**, **Update from my Office 365**, or **Suggest actions**, then
-review the queued items under **Approvals**. Delete `.playbook-data/` to reset the demo.
+review the queued items under **Approvals**. Delete `.account-playbook/demo` in
+your home folder to reset the demo.
 
 To test with a real model in demo mode, set `PLAYBOOK_PROVIDER` to `claude-cli` (uses your local
 signed-in `claude` CLI) or `anthropic` (with `ANTHROPIC_API_KEY`).
@@ -141,7 +154,8 @@ its name to `Request.type` in `playbook/models.py`, and add a trigger button in
 - `playbook/` — Python library, connectors, worker, document generator, and connected UI panel
 - `tests/` — Python and browser-parity test suite
 - `docs/SETUP.md` — Microsoft 365, SharePoint, and hosting guide
-- `.github/workflows/pages.yml` — manual GitHub Pages publish workflow
+- `installer/` — install page, Windows and Mac/Linux installers, and `build.py`, which assembles them
+- `.github/workflows/pages.yml` — tests the installers on Windows, macOS and Linux, then publishes
 
 Run the Python checks:
 

@@ -23,7 +23,8 @@ your network instead; nothing else changes.
 
 1. Create a single-tenant app registration.
 2. Under **Authentication**, add a **Single-page application** with the exact address of the page,
-   including the final slash. Add **Mobile and desktop applications** with `http://localhost` for
+   including the final slash. On GitHub Pages that is
+   `https://<owner>.github.io/<repository>/app/`. Add **Mobile and desktop applications** with `http://localhost` for
    the worker, and allow public client flows.
 3. Under **API permissions**, add these *delegated* Microsoft Graph permissions. All are read-only
    except `Sites.Selected`, whose access is set in step 2.
@@ -66,7 +67,8 @@ audience.
 In the GitHub repository, under **Settings > Secrets and variables > Actions > Variables**, add
 `PLAYBOOK_TENANT_ID`, `PLAYBOOK_CLIENT_ID`, `PLAYBOOK_SITE_HOST` (`contoso.sharepoint.com`) and
 `PLAYBOOK_SITE_PATH` (`/sites/Accounts`). Set **Pages > Source** to **GitHub Actions**, then run
-the **Publish dashboard page** workflow.
+the **Publish site** workflow. The install page is at the root of the site and the dashboard is
+under `/app/`. Without these variables only the install page is published.
 
 To host it elsewhere, set the same names as environment variables, run
 `uv run playbook build-site`, and copy the `site` folder to your web server.
@@ -76,7 +78,8 @@ To host it elsewhere, set the same names as environment variables, run
 Buttons such as **Update from my Office 365** queue a job. The worker on your computer runs it:
 
 ```bash
-uv run playbook worker
+playbook worker          # if you used the installer
+uv run playbook worker   # from a copy of the repository
 ```
 
 It uses the four settings above plus any of these:

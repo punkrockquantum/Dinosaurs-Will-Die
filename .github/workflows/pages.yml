@@ -1,34 +1,90 @@
-name: Publish dashboard page
-# Manual only: publishing makes the empty page public. Account data stays in SharePoint.
-on: workflow_dispatch
+name: Publish site
+# Publishes the install page, plus the empty dashboard page under /app/ once the PLAYBOOK_*
+# variables are set. Account data is never part of the site; it stays in SharePoint.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [installer/**, playbook/**, tests/**, index.html, pyproject.toml, uv.lock, .github/workflows/pages.yml]
 permissions:
   contents: read
+concurrency:
+  group: pages
 jobs:
-  build:
+  check:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
       - run: uv sync --locked && uv run ruff check . && uv run pytest -q
-      - run: uv run playbook build-site --out site
-        env:
-          PLAYBOOK_TENANT_ID: ${{ vars.PLAYBOOK_TENANT_ID }}
-          PLAYBOOK_CLIENT_ID: ${{ vars.PLAYBOOK_CLIENT_ID }}
-          PLAYBOOK_SITE_HOST: ${{ vars.PLAYBOOK_SITE_HOST }}
-          PLAYBOOK_SITE_PATH: ${{ vars.PLAYBOOK_SITE_PATH }}
-          PLAYBOOK_LIBRARY: ${{ vars.PLAYBOOK_LIBRARY || 'Playbook' }}
-      - uses: actions/upload-pages-artifact@v3
-        with:
-          path: site
+
+  installer:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      PLAYBOOK_UNATTENDED: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        id: uv
+      - run: uv run python installer/build.py --url http://127.0.0.1:8123 --out site
+      - name: Install without uv, as a new user would
+        shell: bash
+        run: |
+          python_bin=$(uv run python -c 'import sys; print(sys.executable)')
+          "$python_bin" -m http.server 8123 --bind 127.0.0.1 --directory site >/dev/null 2>&1 &
+          sleep 3
+          # Hide the build's own uv so the installer has to fetch it.
+          rm -f "$(command -v uv)"
+          hash -r
+          if command -v uv; then echo "uv is still present"; exit 1; fi
+          if [ "$RUNNER_OS" = Windows ]; then
+            (cd site && cmd.exe //c Install-Playbook.cmd)
+            test -f "$(cygpath "$USERPROFILE")/Desktop/Account Playbook.lnk"
+          else
+            curl -fsSL http://127.0.0.1:8123/install.sh | sh
+          fi
+          test -x "$HOME/.local/bin/uv"
+          "$HOME/.local/bin/playbook" demo --port 8124 &
+          for _ in $(seq 30); do
+            curl -fs http://127.0.0.1:8124/connected/config.json && exit 0
+            sleep 1
+          done
+          exit 1
+
   deploy:
-    needs: build
+    needs: [check, installer]
+    # Until Pages is switched on, pushes still run the tests above but do not try to publish.
+    if: github.event_name == 'workflow_dispatch' || github.event.repository.has_pages
     runs-on: ubuntu-latest
     permissions:
+      contents: read
       pages: write
       id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
+    env:
+      PLAYBOOK_TENANT_ID: ${{ vars.PLAYBOOK_TENANT_ID }}
+      PLAYBOOK_CLIENT_ID: ${{ vars.PLAYBOOK_CLIENT_ID }}
+      PLAYBOOK_SITE_HOST: ${{ vars.PLAYBOOK_SITE_HOST }}
+      PLAYBOOK_SITE_PATH: ${{ vars.PLAYBOOK_SITE_PATH }}
+      PLAYBOOK_LIBRARY: ${{ vars.PLAYBOOK_LIBRARY || 'Playbook' }}
     steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - id: pages
+        uses: actions/configure-pages@v5
+      - if: vars.PLAYBOOK_TENANT_ID != ''
+        run: uv run playbook build-site --out site/app
+      - run: uv run python installer/build.py --url "$SITE_URL" --out site
+        env:
+          SITE_URL: ${{ steps.pages.outputs.base_url }}
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
       - id: deploy
         uses: actions/deploy-pages@v4
