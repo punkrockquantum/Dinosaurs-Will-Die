@@ -46,7 +46,10 @@ jobs:
             (cd site && cmd.exe //c Install-Playbook.cmd)
             test -f "$(cygpath "$USERPROFILE")/Desktop/Account Playbook.lnk"
           else
-            curl -fsSL http://127.0.0.1:8123/install.sh | sh
+            [ "$RUNNER_OS" = macOS ] && system=Mac || system=Linux
+            curl -fsSO "http://127.0.0.1:8123/Install-Playbook-$system.zip"
+            unzip -q "Install-Playbook-$system.zip" -d opened
+            ./opened/Install\ Playbook.*
           fi
           test -x "$HOME/.local/bin/uv"
           "$HOME/.local/bin/playbook" demo --port 8124 &

@@ -34,7 +34,7 @@ main() {
     fetch "__URL__/download/__WHEEL__" "__WHEEL__" __WHEEL_SHA__
     fetch "__URL__/download/constraints.txt" constraints.txt __CONSTRAINTS_SHA__
     "$uv" tool install --force --python 3.12 --constraints "$work/constraints.txt" "$work/__WHEEL__"
-    "$uv" tool update-shell || true
+    "$uv" tool update-shell >/dev/null 2>&1 || true # Only for typing `playbook`; the shortcut does not need it.
     app="$("$uv" tool dir --bin)/playbook"
 
     if [ "$(uname -s)" = Darwin ]; then

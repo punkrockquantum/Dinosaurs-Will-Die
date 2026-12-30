@@ -10,6 +10,7 @@ import hashlib
 import shutil
 import subprocess
 import tomllib
+import zipfile
 from pathlib import Path
 
 HERE = Path(__file__).parent
@@ -61,12 +62,23 @@ def build(url: str, out: Path) -> None:
     }
     if (out / "app" / "index.html").exists():
         values["<!--APP-->"] = '<a href="app/">Open the shared dashboard</a> (work sign-in needed), '
-    for name in ("index.html", "install.sh", "install.ps1", "Install-Playbook.cmd"):
+
+    def filled(name: str) -> str:
         text = (HERE / name).read_text("utf-8")
         for key, value in values.items():
             text = text.replace(key, value)
+        return text
+
+    for name in ("index.html", "install.sh", "install.ps1", "Install-Playbook.cmd"):
         # Windows batch files need Windows line endings; the shell script must not have them.
-        (out / name).write_text(text, "utf-8", newline="\r\n" if name.endswith((".cmd", ".ps1")) else "\n")
+        (out / name).write_text(filled(name), "utf-8", newline="\r\n" if name.endswith((".cmd", ".ps1")) else "\n")
+    # A zip keeps the file executable, which a plain browser download does not.
+    for system, suffix in (("Mac", ".command"), ("Linux", ".sh")):
+        entry = zipfile.ZipInfo(f"Install Playbook{suffix}")
+        entry.create_system = 3  # Unix, so the mode below is honoured even when built on Windows.
+        entry.external_attr = 0o100755 << 16
+        with zipfile.ZipFile(out / f"Install-Playbook-{system}.zip", "w") as archive:
+            archive.writestr(entry, filled("install-playbook.sh"))
     (out / ".nojekyll").touch()
 
 

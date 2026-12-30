@@ -19,7 +19,6 @@ p{margin:0 0 14px}p:last-child,ul:last-child{margin-bottom:0}
 .go{display:block;width:100%;text-align:center;background:var(--blue);color:#fff;border:0;border-radius:11px;padding:16px;font-family:inherit;font-size:19px;font-weight:700;line-height:1.3;text-decoration:none;cursor:pointer;margin:16px 0}
 .go:hover{background:#154d77}
 :focus-visible{outline:3px solid #2bb7c8;outline-offset:3px}
-pre{background:#10202f;color:#e8f3fb;border-radius:10px;padding:14px;margin:14px 0;overflow:auto;font-size:14px}
 .muted{color:var(--muted);font-size:15px}
 a{color:var(--blue)}ul{padding-left:20px;margin:0 0 14px}
 .tabs{display:flex;gap:8px;margin-bottom:20px}
@@ -37,17 +36,22 @@ a{color:var(--blue)}ul{padding-left:20px;margin:0 0 14px}
 <section>
 <div class="tabs" role="group" aria-label="Your computer">
 <button type="button" data-os="windows" aria-pressed="true">Windows</button>
-<button type="button" data-os="unix" aria-pressed="false">Mac or Linux</button>
+<button type="button" data-os="mac" aria-pressed="false">Mac</button>
+<button type="button" data-os="linux" aria-pressed="false">Linux</button>
 </div>
 <div data-for="windows">
 <a class="go" href="Install-Playbook.cmd" download>Download for Windows</a>
 <p>Open the downloaded file. It installs everything and starts the Playbook.</p>
 <p class="muted">Windows may warn that the publisher is unknown, because the installer is not signed. Some company computers block it; ask IT if so.</p>
 </div>
-<div data-for="unix" hidden>
-<button type="button" class="go" id="copy">Copy the install command</button>
-<p>Open <b>Terminal</b>, paste the command and press Return. It installs everything and starts the Playbook.</p>
-<pre id="command">curl -fsSL __URL__/install.sh | sh</pre>
+<div data-for="mac" hidden>
+<a class="go" href="Install-Playbook-Mac.zip" download>Download for Mac</a>
+<p>Open the downloaded zip, then double-click <b>Install Playbook</b>. It installs everything and starts the Playbook.</p>
+<p class="muted">The first time, your Mac will block it, because the installer is not signed with Apple. Click <b>Done</b>, open <b>System Settings &gt; Privacy &amp; Security</b>, scroll down and click <b>Open Anyway</b>. Some company computers do not allow this; ask IT if so.</p>
+</div>
+<div data-for="linux" hidden>
+<a class="go" href="Install-Playbook-Linux.zip" download>Download for Linux</a>
+<p>Extract the downloaded zip, right-click <b>Install Playbook</b> and choose <b>Run as a Program</b>. It installs everything and starts the Playbook.</p>
 </div>
 </section>
 <section>
@@ -70,17 +74,8 @@ const pick = (os) => {
   document.querySelectorAll('[data-for]').forEach((d) => { d.hidden = d.dataset.for !== os; });
 };
 document.querySelectorAll('[data-os]').forEach((b) => b.addEventListener('click', () => pick(b.dataset.os)));
-if (!/Windows/.test(navigator.userAgent)) pick('unix');
-const copy = document.getElementById('copy'), command = document.getElementById('command');
-copy.addEventListener('click', async () => {
-  try {
-    await navigator.clipboard.writeText(command.textContent);
-    copy.textContent = 'Copied. Now paste it into Terminal';
-  } catch {
-    getSelection().selectAllChildren(command);
-    copy.textContent = 'Press Ctrl+C or ⌘C to copy';
-  }
-});
+if (/Mac/.test(navigator.userAgent)) pick('mac');
+else if (/Linux/.test(navigator.userAgent) && !/Android/.test(navigator.userAgent)) pick('linux');
 </script>
 </body>
 </html>

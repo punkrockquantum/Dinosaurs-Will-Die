@@ -45,10 +45,10 @@ The repository contains only the blank template and made-up sample data.
 
 Use the install page: **https://punkrockquantum.github.io/Dinosaurs-Will-Die/**
 
-On Windows, download and open one file. On a Mac or Linux, paste one command. Both install
+Download the installer for Windows, Mac or Linux and open it. It installs
 [uv](https://docs.astral.sh/uv/) if it is missing, then the Playbook, a shortcut, and start it with
-sample data. No administrator rights are needed. The Windows installer is not code-signed, so
-Windows may warn first.
+sample data. No administrator rights are needed. The installers are not code-signed, so Windows may
+warn first, and a Mac needs **System Settings > Privacy & Security > Open Anyway** the first time.
 
 To update, install again. To remove it, run `uv tool uninstall account-playbook` and delete the
 shortcut.
