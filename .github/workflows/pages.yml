@@ -36,7 +36,9 @@ jobs:
           python_bin=$(uv run python -c 'import sys; print(sys.executable)')
           "$python_bin" -m http.server 8123 --bind 127.0.0.1 --directory site >/dev/null 2>&1 &
           sleep 3
-          # Hide the build's own uv so the installer has to fetch it.
+          # Hide the build's own uv, its settings and its Python so the installer has to fetch them.
+          unset UV_TOOL_DIR UV_TOOL_BIN_DIR UV_PYTHON_INSTALL_DIR UV_CACHE_DIR
+          export UV_PYTHON_PREFERENCE=only-managed
           rm -f "$(command -v uv)"
           hash -r
           if command -v uv; then echo "uv is still present"; exit 1; fi
