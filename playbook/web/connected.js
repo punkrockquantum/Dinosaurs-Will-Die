@@ -1,560 +1,14 @@
-/* Account intelligence panel. Added around the unchanged Playbook page by playbook/site.py.
+/* Account intelligence screens. Added around the unchanged Playbook page by playbook/site.py.
+   Rules are in logic.js; storage and account connections are in sources.js.
    All text from data goes in through textContent, never as HTML. */
 (function () {
   'use strict';
 
-  // ---- Shared logic (the score formula matches playbook/scoring.py; tests compare them) ----
-
-  const WEIGHTS = { engagement: 25, sentiment: 20, stakeholders: 20, commercial: 15, risk: 10, delivery: 10 };
-  const PARTS = {
-    engagement: 'Engagement', sentiment: 'Sentiment', stakeholders: 'Stakeholders',
-    commercial: 'Commercial', risk: 'Risk position', delivery: 'Action delivery',
-  };
-  const days = (from, to) => Math.round((Date.parse(to) - Date.parse(from)) / 86400000);
-  const limit = (x) => Math.max(0, Math.min(100, x));
-  const clamp = (x) => Math.floor(limit(x) + 0.5);
-  const total = (list) => list.reduce((a, b) => a + b, 0);
-
-  function score(record, today) {
-    const recent = (kind, max) => record.facts.filter((f) =>
-      (!kind || f.kind === kind) && f.observed_on && days(f.observed_on, today) >= 0 && days(f.observed_on, today) <= max);
-    const parts = Object.fromEntries(Object.keys(WEIGHTS).map((k) => [k, null]));
-    const meetings = recent('interaction', 100000);
-    if (meetings.length) {
-      const latest = Math.min(...meetings.map((f) => days(f.observed_on, today)));
-      parts.engagement = clamp((limit((100 * (120 - latest)) / 106) + Math.min(100, 20 * recent('interaction', 90).length)) / 2);
-    }
-    const moods = recent(null, 180).map((f) => f.sentiment).filter((x) => x !== null && x !== undefined);
-    if (moods.length) parts.sentiment = clamp((total(moods) / moods.length + 1) * 50);
-    const people = record.facts.filter((f) => f.kind === 'person');
-    if (people.length) parts.stakeholders = clamp(15 * people.length + 20 * people.filter((f) => f.senior).length);
-    const deals = recent('opportunity', 180);
-    if (deals.length) parts.commercial = clamp(40 + 20 * deals.length);
-    const risks = record.facts.filter((f) => f.kind === 'risk');
-    if (risks.length) parts.risk = clamp(100 - total(risks.map((f) => ({ High: 60, Medium: 40, Low: 20 })[f.severity || 'Medium'])));
-    const done = record.actions.filter((a) => a.status === 'Done').length;
-    const late = record.actions.filter((a) => a.status !== 'Done' && a.due && a.due < today).length;
-    if (done + late) parts.delivery = clamp((100 * done) / (done + late));
-    const known = Object.entries(parts).filter(([, v]) => v !== null);
-    const coverage = total(known.map(([k]) => WEIGHTS[k]));
-    if (coverage < 50) return { value: null, coverage, band: 'Not enough data', parts };
-    const value = clamp(total(known.map(([k, v]) => WEIGHTS[k] * v)) / coverage);
-    const band = value >= 75 ? 'Strong' : value >= 55 ? 'Healthy' : value >= 35 ? 'Needs attention' : 'At risk';
-    return { value, coverage, band, parts };
-  }
-
-  /** Returns a new record with a super-user's decision applied. The input is not changed. */
-  function decide(record, proposal, decision, who, when, reason) {
-    const next = structuredClone(record);
-    if (next.audit.some((a) => a.proposal === proposal.id)) return next;
-    const today = when.slice(0, 10);
-    const before = score(next, today).value;
-    const p = structuredClone(proposal.payload);
-    const entry = {
-      proposal: proposal.id, decision, type: proposal.type, by: who, at: when, reason: reason || '',
-      title: p.title || (proposal.type === 'playbook' ? 'Playbook update' : 'Action update'),
-      fingerprint: proposal.fingerprint || '', submitted_by: proposal.author || '',
-    };
-    if (decision === 'approved') {
-      if (proposal.type === 'fact') {
-        const old = p.kind === 'interaction' ? -1 : next.facts.findIndex((f) => f.kind === p.kind && f.key === p.key);
-        if (old >= 0) { entry.replaced = next.facts[old].value; next.facts.splice(old, 1); }
-        next.facts.push(p);
-      } else if (proposal.type === 'action') {
-        next.actions.push({ ...p, baseline_score: before });
-      } else if (proposal.type === 'action_update') {
-        const action = next.actions.find((a) => a.id === p.id);
-        if (!action) throw Error('That action no longer exists');
-        entry.title = action.title;
-        for (const k of ['status', 'owner', 'due', 'outcome']) if (k in p) action[k] = p[k];
-        if (action.status === 'Done') { action.done_on = today; action.result_score = score(next, today).value; }
-        else { action.done_on = null; action.result_score = null; }
-      } else if (proposal.type === 'playbook') {
-        next.playbook = p;
-      } else throw Error('Unknown kind of update');
-      next.history.push({ date: today, score: score(next, today).value, reason: entry.title });
-    }
-    next.audit.push(entry);
-    return next;
-  }
-
-  const FRESH_DAYS = { person: 365, opportunity: 60, risk: 60, interaction: 120, commitment: 180, metric: 90, profile: 730, news: 180 };
-  const TRUST = { clari: 4, manual: 3, excel: 3, calendar: 3, outlook: 2, teams: 2, web: 1 };
-  const KEYWORD_RULES = [
-    [/\brenew(al|ing)?\b/i, 'commitment', 'renewal', null],
-    [/\b(delay|slip|late|outage|escalat\w+|concern\w*|unhappy|frustrated)\b/i, 'risk', 'delivery concern', -0.6],
-    [/\b(expan\w+|additional capacity|new site|more capacity)\b/i, 'opportunity', 'expansion interest', 0.5],
-    [/\b(thank you|great work|pleased|impressed|delighted)\b/i, 'interaction', 'positive feedback', 0.8],
-  ];
-  const addDays = (iso, delta) => new Date(Date.parse(iso + 'T12:00:00Z') + delta * 86400000).toISOString().slice(0, 10);
-  const shortExcerpt = (text) => {
-    const clean = String(text || '').trim().replace(/\s+/g, ' ');
-    return clean.length <= 300 ? clean : clean.slice(0, 297) + '...';
-  };
-  const plainHtml = (value) => String(value || '')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/&nbsp;/gi, ' ').replace(/&amp;/gi, '&').replace(/&lt;/gi, '<').replace(/&gt;/gi, '>').replace(/&quot;/gi, '"').replace(/&#39;/g, "'")
-    .replace(/\s+/g, ' ').trim();
-  const mentionedIn = (account, text) => {
-    const names = [account.name, ...(account.aliases || []), ...(account.domains || [])];
-    return names.some((n) => {
-      const term = (n || '').trim();
-      if (!term) return false;
-      const esc = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      return new RegExp(`(?<!\\w)${esc}(?!\\w)`, 'i').test(text || '');
-    });
-  };
-  const factKey = (f) => `${f.kind}|${f.key}|${(f.value || '').trim().toLowerCase()}|${f.source.url || f.source.label}`;
-
-  function factsByKeyword(messages, makeId = () => Math.random().toString(16).slice(2, 18)) {
-    const facts = [];
-    for (const msg of messages) {
-      for (const sentence of String(msg.text || '').split(/(?<=[.!?])\s+|\n/)) {
-        const s = sentence.trim();
-        if (!s) continue;
-        for (const [pattern, kind, key, sentiment] of KEYWORD_RULES) {
-          if (pattern.test(s)) {
-            facts.push({
-              id: makeId(), kind, key, title: key[0].toUpperCase() + key.slice(1),
-              value: s.slice(0, 200), excerpt: shortExcerpt(s), sentiment,
-              severity: kind === 'risk' ? 'Medium' : null, senior: false, due: null, owner: '',
-              observed_on: msg.sent_on, source: msg.source,
-            });
-            break;
-          }
-        }
-      }
-    }
-    return facts;
-  }
-
-  function checkFact(fact, account, record, todayStr, aboutAccount = false) {
-    const flags = [];
-    const add = (code, level, message) => flags.push({ code, level, message });
-    if (!fact.observed_on) add('no_date', 'warn', 'The source gives no date, so its age is unknown.');
-    else if (fact.observed_on > todayStr) add('future_date', 'block', `Dated in the future (${fact.observed_on}).`);
-    else if (days(fact.observed_on, todayStr) > FRESH_DAYS[fact.kind]) {
-      const age = days(fact.observed_on, todayStr);
-      add('stale', 'warn', `${age} days old; this kind of information usually lasts ${FRESH_DAYS[fact.kind]} days.`);
-    }
-    const text = `${fact.title} ${fact.value} ${fact.excerpt || ''} ${fact.source.label} ${fact.source.url || ''}`;
-    if (!aboutAccount && !mentionedIn(account, text)) add('not_about_account', 'warn', `Nothing in this item mentions ${account.name}.`);
-    const current = fact.kind === 'interaction' ? null : record.facts.find((f) => f.kind === fact.kind && f.key === fact.key);
-    if (current && current.value.trim().toLowerCase() !== fact.value.trim().toLowerCase()) {
-      const older = fact.observed_on && current.observed_on && fact.observed_on < current.observed_on;
-      const weaker = TRUST[fact.source.system] < TRUST[current.source.system];
-      if (older) add('older_than_approved', 'block', `Older than the approved value "${current.value}".`);
-      else if (weaker) add('conflict', 'warn', `Disagrees with "${current.value}" from a stronger source (${current.source.system}).`);
-      else add('replaces', 'info', `Replaces the approved value "${current.value}".`);
-    }
-    if (fact.source.system === 'web') add('public_source', 'info', 'Public web information. Open the link before approving.');
-    return flags;
-  }
-
-  function advise(flags) {
-    const levels = new Set(flags.map((f) => f.level));
-    return levels.has('block') ? 'reject' : levels.has('warn') ? 'review' : 'approve';
-  }
-
-  function ruleActions(record, todayStr, makeId = () => Math.random().toString(16).slice(2, 18)) {
-    const found = [];
-    const taken = new Set(record.actions.map((a) => a.title.toLowerCase()));
-    const add = (title, why, priority, dueIn, evidence) => {
-      if (taken.has(title.toLowerCase())) return;
-      taken.add(title.toLowerCase());
-      found.push({
-        id: makeId(), title: title.slice(0, 200), why: why.slice(0, 600), priority, owner: '',
-        due: addDays(todayStr, dueIn), status: 'Not Started', outcome: '', evidence, baseline_score: null, result_score: null, done_on: null,
-      });
-    };
-    const meetings = record.facts.filter((f) => f.kind === 'interaction' && f.observed_on);
-    if (meetings.length) {
-      const last = meetings.reduce((a, b) => (a.observed_on > b.observed_on ? a : b));
-      const gap = days(last.observed_on, todayStr);
-      if (gap > 30) add('Book a customer catch-up', `The last recorded contact was ${gap} days ago.`, 'High', 7, [last.id]);
-    }
-    for (const r of record.facts.filter((f) => f.kind === 'risk' && f.severity === 'High')) {
-      add(`Agree a plan for: ${r.title}`, `This is an open high-severity risk. ${r.value}`, 'High', 7, [r.id]);
-    }
-    for (const item of record.facts.filter((f) => (f.kind === 'commitment' || f.kind === 'opportunity') && f.due)) {
-      const d = days(todayStr, item.due);
-      if (d >= 0 && d <= 120) {
-        add(`Prepare for ${item.title} on ${item.due}`, `It is due in ${d} days. ${item.value}`, d <= 45 ? 'High' : 'Medium', Math.max(1, Math.min(14, d)), [item.id]);
-      }
-    }
-    const people = record.facts.filter((f) => f.kind === 'person');
-    if (people.length && !people.some((p) => p.senior)) {
-      add('Identify a senior sponsor at the customer', 'None of the approved contacts is a director or above.', 'Medium', 30, people.map((p) => p.id));
-    }
-    const old = record.facts.filter((f) => ['opportunity', 'risk', 'commitment'].includes(f.kind) && f.observed_on && days(f.observed_on, todayStr) > FRESH_DAYS[f.kind]);
-    if (old.length) {
-      add('Confirm out-of-date account details', `${old.length} approved items are past their usual lifetime: ${old.slice(0, 4).map((f) => f.title).join(', ')}`, 'Medium', 14, old.map((f) => f.id));
-    }
-    return found;
-  }
-
-  async function pullOffice365Graph(account, graphAll, todayStr, lookbackDays = 90, makeId = () => Math.random().toString(16).slice(2, 18)) {
-    const since = addDays(todayStr, -lookbackDays);
-    const term = account.name.replace(/["\\]/g, ' ').trim();
-    const messages = [];
-    const facts = [];
-    const notes = [];
-    const parts = [
-      ['Outlook', async () => {
-        const q = new URLSearchParams({
-          $search: `"${term}"`, $select: 'id,subject,from,receivedDateTime,uniqueBody,webLink,sensitivity', $top: '25',
-        });
-        const rows = await graphAll(`/me/messages?${q}`, 40, { Prefer: 'outlook.body-content-type="text"' });
-        for (const row of rows) {
-          const sent = (row.receivedDateTime || '').slice(0, 10);
-          if (!sent || sent < since || ['private', 'personal', 'confidential'].includes(row.sensitivity)) continue;
-          const sender = (row.from && row.from.emailAddress) || {};
-          const text = `Subject: ${row.subject || ''}\n${(row.uniqueBody && row.uniqueBody.content) || ''}`;
-          if (!mentionedIn(account, `${text} ${sender.address || ''}`)) continue;
-          const label = `Email from ${sender.name || 'unknown'}: ${row.subject || 'no subject'}`.slice(0, 300);
-          const url = /^https:\/\//.test(row.webLink || '') ? row.webLink : '';
-          messages.push({ id: row.id, text: text.slice(0, 6000), sent_on: sent, source: { system: 'outlook', label, url } });
-        }
-      }],
-      ['Teams chats', async () => {
-        const chats = await graphAll('/me/chats?$top=50', 30);
-        for (const chat of chats) {
-          const q = new URLSearchParams({
-            $top: '50', $orderby: 'lastModifiedDateTime desc', $filter: `lastModifiedDateTime gt ${since}T00:00:00.000Z`,
-          });
-          const rows = await graphAll(`/chats/${chat.id}/messages?${q}`, 50);
-          const about = mentionedIn(account, chat.topic || '');
-          for (const row of rows) {
-            const text = plainHtml(row.body && row.body.content);
-            if (row.messageType !== 'message' || !text) continue;
-            if (!about && !mentionedIn(account, text)) continue;
-            const sender = (row.from && row.from.user && row.from.user.displayName) || 'unknown';
-            const rawUrl = row.webUrl || chat.webUrl || '';
-            const url = /^https:\/\//.test(rawUrl) ? rawUrl : '';
-            messages.push({ id: row.id, text: text.slice(0, 6000), sent_on: (row.createdDateTime || '').slice(0, 10), source: { system: 'teams', label: `Teams chat, ${sender}`.slice(0, 300), url } });
-          }
-        }
-      }],
-      ['Calendar', async () => {
-        const q = new URLSearchParams({
-          startDateTime: `${since}T00:00:00Z`, endDateTime: `${todayStr}T23:59:59Z`,
-          $select: 'id,subject,start,attendees,webLink,sensitivity,isCancelled', $top: '100',
-        });
-        const rows = await graphAll(`/me/calendarView?${q}`, 500);
-        for (const row of rows) {
-          const guests = (row.attendees || []).map((a) => a.emailAddress || {});
-          const who = guests.map((g) => g.address || '').join(' ');
-          if (row.isCancelled || ['private', 'personal', 'confidential'].includes(row.sensitivity)) continue;
-          if (!mentionedIn(account, `${row.subject || ''} ${who}`)) continue;
-          const day = ((row.start && row.start.dateTime) || '').slice(0, 10);
-          if (!day) continue;
-          const title = `Meeting: ${row.subject || 'no subject'}`.slice(0, 200);
-          const url = /^https:\/\//.test(row.webLink || '') ? row.webLink : '';
-          facts.push({
-            id: makeId(), kind: 'interaction', key: `meeting ${day} ${title}`.toLowerCase().slice(0, 120),
-            title, value: `${guests.length} invited`, excerpt: '', sentiment: null, severity: null,
-            senior: false, due: null, owner: '', observed_on: day,
-            source: { system: 'calendar', label: 'Outlook calendar', url },
-          });
-        }
-      }],
-    ];
-    let failed = 0;
-    for (const [name, run] of parts) {
-      try { await run(); } catch (e) {
-        failed += 1;
-        const reason = e && (e.status === 401 || e.status === 403) ? 'permission was refused' : `error ${(e && e.status) || 'unknown'}`;
-        notes.push(`${name} could not be read: ${reason}`);
-      }
-    }
-    if (failed === parts.length) throw Error('Office 365 could not be read. ' + notes.join('; '));
-    return { facts: [...factsByKeyword(messages, makeId), ...facts], notes };
-  }
-
-  if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { score, decide, mentionedIn, factsByKeyword, checkFact, advise, ruleActions, pullOffice365Graph };
-    return;
-  }
-
-  // ---- Storage ----
-
-  class StoreError extends Error { constructor(message, status) { super(message); this.status = status; } }
-  const explain = (status) => ({
-    401: 'Your sign-in has expired. Reload the page to sign in again.',
-    403: 'You do not have permission to do that.',
-    404: 'That item no longer exists.',
-    409: 'Someone else changed this first. Reload and try again.',
-    412: 'Someone else changed this first. Reload and try again.',
-    413: 'The file is larger than 10 MB.',
-  })[status] || `The request failed (error ${status}).`;
-
-  function browserDemoStore() {
-    const KEY = 'playbook_browser_demo_v1';
-    const ROLE_KEY = 'playbook_browser_demo_role_v1';
-    const ROLES = { superuser: { name: 'alex@sample.example', role: 'SuperUser' }, contributor: { name: 'sam@sample.example', role: 'Contributor' }, viewer: { name: 'jordan@sample.example', role: 'Viewer' } };
-    const src = (system, label) => ({ system, label: `Sample: ${label}`, url: '' });
-    const seed = () => {
-      const t = today();
-      const ago = (n) => addDays(t, -n);
-      const mk = (record) => {
-        const s = score(record, t).value;
-        record.actions[0].baseline_score = s;
-        record.history = [{ date: t, score: s, reason: 'Sample data created' }];
-        return record;
-      };
-      const northwind = mk({
-        account: { slug: 'northwind-cloud', name: 'Northwind Cloud', aliases: ['Northwind'], domains: ['northwind.example'], clari_opportunities: [] },
-        facts: [
-          { id: newId(), kind: 'person', key: 'priya raman', title: 'Priya Raman', value: 'VP Infrastructure', senior: true, observed_on: ago(40), excerpt: '', sentiment: null, severity: null, due: null, owner: '', source: src('excel', 'stakeholder report') },
-          { id: newId(), kind: 'person', key: 'tom ellis', title: 'Tom Ellis', value: 'Network Architect', senior: false, observed_on: ago(12), excerpt: '', sentiment: null, severity: null, due: null, owner: '', source: src('excel', 'stakeholder report') },
-          { id: newId(), kind: 'opportunity', key: 'emea expansion', title: 'EMEA expansion', value: 'Solution design · 2.4 MW across Frankfurt and London', senior: false, observed_on: ago(9), excerpt: '', sentiment: null, severity: null, due: addDays(t, 75), owner: '', source: src('clari', 'opportunity') },
-          { id: newId(), kind: 'interaction', key: 'quarterly review', title: 'Quarterly business review', value: 'Roadmap and capacity discussed', senior: false, observed_on: ago(18), excerpt: '', sentiment: 0.6, severity: null, due: null, owner: '', source: src('calendar', 'meeting') },
-          { id: newId(), kind: 'risk', key: 'cooling design', title: 'Liquid cooling design not agreed', value: 'Customer has not confirmed rack density above 50 kW', senior: false, observed_on: ago(9), excerpt: '', sentiment: null, severity: 'High', due: null, owner: '', source: src('teams', 'project chat') },
-        ],
-        actions: [{ id: newId(), title: 'Confirm rack density with the customer', why: 'The cooling design depends on it.', priority: 'High', owner: 'Solutions Engineering', due: addDays(t, 10), status: 'In Progress', outcome: '', evidence: [], baseline_score: null, result_score: null, done_on: null }],
-        playbook: null, history: [], audit: [],
-      });
-      const fabrikam = mk({
-        account: { slug: 'fabrikam-ai', name: 'Fabrikam AI', aliases: ['Fabrikam'], domains: ['fabrikam.example'], clari_opportunities: [] },
-        facts: [
-          { id: newId(), kind: 'person', key: 'lena ortiz', title: 'Lena Ortiz', value: 'Procurement Manager', senior: false, observed_on: ago(150), excerpt: '', sentiment: null, severity: null, due: null, owner: '', source: src('excel', 'stakeholder report') },
-          { id: newId(), kind: 'interaction', key: 'site visit', title: 'Site visit', value: 'Customer raised concerns about delivery dates', senior: false, observed_on: ago(82), excerpt: '', sentiment: -0.4, severity: null, due: null, owner: '', source: src('calendar', 'meeting') },
-          { id: newId(), kind: 'opportunity', key: 'ashburn cluster', title: 'Ashburn training cluster', value: 'Qualification · 6 MW', senior: false, observed_on: ago(70), excerpt: '', sentiment: null, severity: null, due: null, owner: '', source: src('clari', 'opportunity') },
-        ],
-        actions: [{ id: newId(), title: 'Send a revised delivery schedule', why: 'Promised at the last site visit.', priority: 'High', owner: 'Account Team', due: ago(20), status: 'Not Started', outcome: '', evidence: [], baseline_score: null, result_score: null, done_on: null }],
-        playbook: null, history: [], audit: [],
-      });
-      const files = {};
-      for (const rec of [northwind, fabrikam]) files[`approved/${rec.account.slug}.json`] = { body: JSON.stringify(rec), etag: newId(), author: 'sample' };
-      return files;
-    };
-    let files;
-    try { files = JSON.parse(sessionStorage.getItem(KEY) || 'null') || seed(); } catch { files = seed(); }
-    const save = () => { try { sessionStorage.setItem(KEY, JSON.stringify(files)); } catch {} };
-    let user = null;
-    try { user = JSON.parse(sessionStorage.getItem(ROLE_KEY) || 'null'); } catch {}
-    const writeFile = (path, body, etag) => {
-      const existing = files[path];
-      if (etag && (!existing || existing.etag !== etag)) throw new StoreError(explain(412), 412);
-      if (!etag && existing && path.startsWith('approved/')) throw new StoreError(explain(409), 409);
-      files[path] = { body: typeof body === 'string' ? body : '', etag: newId(), author: (user && user.name) || 'demo' };
-      save();
-    };
-    const queueProposals = (record, facts, aboutAccount) => {
-      const known = new Set(record.facts.map(factKey));
-      for (const [p, entry] of Object.entries(files)) {
-        if (!p.startsWith('proposals/')) continue;
-        const prop = JSON.parse(entry.body);
-        if (prop.account === record.account.slug && prop.type === 'fact') known.add(factKey(prop.payload));
-      }
-      let added = 0;
-      for (const f of facts) {
-        const fp = factKey(f);
-        if (known.has(fp)) continue;
-        known.add(fp);
-        const flags = checkFact(f, record.account, record, today(), aboutAccount);
-        const id = newId();
-        writeFile(`proposals/${record.account.slug}--${id}.json`, JSON.stringify({
-          id, account: record.account.slug, type: 'fact', payload: f, flags, advice: advise(flags), fingerprint: fp, submitted_at: new Date().toISOString(),
-        }));
-        added += 1;
-      }
-      return added;
-    };
-    const runDemoJob = (jobPath, job) => {
-      const recEntry = files[`approved/${job.account}.json`];
-      if (!recEntry) return;
-      const record = JSON.parse(recEntry.body);
-      const t = today();
-      const name = record.account.name;
-      if (job.type === 'office365') {
-        const msgs = [
-          { id: '0', text: `Hi team, ${name} would like to discuss the renewal before the end of next quarter. They are pleased with the support so far.`, sent_on: addDays(t, -3), source: src('outlook', `Email about ${name} renewal`) },
-          { id: '1', text: `The ${name} team is concerned about a delay to the Frankfurt cross-connects.`, sent_on: addDays(t, -6), source: src('teams', 'Teams chat, delivery team') },
-          { id: '2', text: `${name} asked about additional capacity in Singapore.`, sent_on: addDays(t, -210), source: src('outlook', `Email about ${name} capacity`) },
-        ];
-        const added = queueProposals(record, factsByKeyword(msgs, newId), true);
-        job.status = 'done';
-        job.message = added ? `${added} sample items sent for approval. No real mailbox was read.` : 'No new sample items.';
-      } else if (job.type === 'clari') {
-        const fact = { id: newId(), kind: 'opportunity', key: 'interconnection upgrade', title: 'Interconnection upgrade', value: 'Proposal · amount 480000', excerpt: '', sentiment: null, severity: null, senior: false, due: addDays(t, 60), owner: '', observed_on: t, source: src('clari', 'opportunity') };
-        const added = queueProposals(record, [fact], true);
-        job.status = 'done';
-        job.message = added ? '1 sample opportunity sent for approval. Clari was not contacted.' : 'No new sample items.';
-      } else if (job.type === 'research') {
-        const items = [
-          { id: newId(), kind: 'news', key: 'regional expansion', title: `${name} announces regional expansion`, value: 'Plans two new European regions next year', excerpt: '', sentiment: 0.3, severity: null, senior: false, due: null, owner: '', observed_on: addDays(t, -14), source: src('web', 'press release') },
-          { id: newId(), kind: 'news', key: 'old funding round', title: `${name} completes funding round`, value: 'Growth funding for new products', excerpt: '', sentiment: null, severity: null, senior: false, due: null, owner: '', observed_on: addDays(t, -400), source: src('web', 'news article') },
-        ];
-        const added = queueProposals(record, items, true);
-        job.status = 'done';
-        job.message = added ? `${added} sample news items sent for approval.` : 'No new sample items.';
-      } else if (job.type === 'actions') {
-        const suggested = ruleActions(record, t, newId);
-        let added = 0;
-        for (const a of suggested) {
-          const id = newId();
-          writeFile(`proposals/${record.account.slug}--${id}.json`, JSON.stringify({
-            id, account: record.account.slug, type: 'action', payload: a, flags: [], advice: 'approve', fingerprint: a.title.toLowerCase(), submitted_at: new Date().toISOString(),
-          }));
-          added += 1;
-        }
-        job.status = 'done';
-        job.message = added ? `${added} suggested actions sent for approval.` : 'No new actions suggested.';
-      } else {
-        job.status = 'done';
-        job.message = 'Excel import and PowerPoint/Word plans need the installed Playbook or a shared worker.';
-      }
-      files[jobPath] = { body: JSON.stringify(job), etag: newId(), author: (user && user.name) || 'demo' };
-      save();
-    };
-    return {
-      demo: true,
-      async start() { return user; },
-      async signIn(role) {
-        user = ROLES[role] || ROLES.superuser;
-        try { sessionStorage.setItem(ROLE_KEY, JSON.stringify(user)); } catch {}
-        return user;
-      },
-      async signOut() {
-        try { sessionStorage.removeItem(ROLE_KEY); } catch {}
-        location.reload();
-      },
-      async list(folder) {
-        const prefix = folder + '/';
-        return Object.entries(files).filter(([p]) => p.startsWith(prefix)).map(([path, v]) => ({ path, etag: v.etag, author: v.author }));
-      },
-      async read(path) {
-        const v = files[path];
-        if (!v) throw new StoreError(explain(404), 404);
-        return { data: JSON.parse(v.body), etag: v.etag, author: v.author };
-      },
-      async write(path, body, etag) {
-        if (!user || user.role === 'Viewer') throw new StoreError(explain(403), 403);
-        if (path.startsWith('approved/') && user.role !== 'SuperUser') throw new StoreError(explain(403), 403);
-        writeFile(path, body, etag);
-        if (path.startsWith('requests/')) runDemoJob(path, JSON.parse(body));
-      },
-      async remove(path) {
-        if (!user || user.role !== 'SuperUser') throw new StoreError(explain(403), 403);
-        delete files[path];
-        save();
-      },
-      async open() { toast('Downloads are only available when running the installed Playbook.'); },
-    };
-  }
-
-  function demoStore() {
-    const call = async (url, options) => {
-      const response = await fetch(url, options);
-      if (!response.ok) throw new StoreError(explain(response.status), response.status);
-      return response;
-    };
-    const file = (path) => 'api/files/' + path;
-    return {
-      demo: true,
-      async start() { try { return await (await call('api/me')).json(); } catch (e) { if (e.status === 401) return null; throw e; } },
-      signIn: async (role) => (await call('api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ role }) })).json(),
-      signOut: async () => { await call('api/logout', { method: 'POST' }); location.reload(); },
-      list: async (folder) => (await call('api/list/' + folder)).json(),
-      async read(path) { const r = await call(file(path)); return { data: await r.json(), etag: r.headers.get('ETag'), author: r.headers.get('X-Author') }; },
-      write: (path, body, etag) => call(file(path), { method: 'PUT', headers: etag ? { 'If-Match': etag } : {}, body }),
-      remove: (path) => call(file(path), { method: 'DELETE' }),
-      open: async (path) => { const a = document.createElement('a'); a.href = file(path); a.download = ''; a.click(); },
-    };
-  }
-
-  function sharePointStore(config) {
-    const GRAPH = 'https://graph.microsoft.com/v1.0';
-    const scopes = ['User.Read', 'Sites.Selected'];
-    let app, base;
-    const tokenFor = async (wanted) => {
-      try { return (await app.acquireTokenSilent({ scopes: wanted, account: app.getActiveAccount() })).accessToken; }
-      catch (e) {
-        if (e instanceof msal.InteractionRequiredAuthError) {
-          if (wanted === scopes) { await app.acquireTokenRedirect({ scopes: wanted }); return new Promise(() => {}); }
-          return (await app.acquireTokenPopup({ scopes: wanted, account: app.getActiveAccount() })).accessToken;
-        }
-        throw e;
-      }
-    };
-    const token = () => tokenFor(scopes);
-    const callWith = async (wanted, path, options = {}) => {
-      const response = await fetch(path.startsWith(GRAPH) ? path : GRAPH + path, {
-        ...options, headers: { ...options.headers, Authorization: 'Bearer ' + (await tokenFor(wanted)) },
-      });
-      if (!response.ok) throw new StoreError(explain(response.status), response.status);
-      return response;
-    };
-    const call = (path, options = {}) => callWith(scopes, path, options);
-    const json = async (path) => (await call(path)).json();
-    const all = async (path) => {
-      const rows = [];
-      for (let next = path; next;) { const page = await json(next); rows.push(...page.value); next = page['@odata.nextLink']; }
-      return rows;
-    };
-    const author = (raw) => ((raw.lastModifiedBy || {}).user || {}).email || ((raw.lastModifiedBy || {}).user || {}).displayName || 'unknown';
-    const connect = async () => {
-      const site = await json(`/sites/${config.siteHost}:${encodeURI(config.sitePath)}`);
-      const drive = (await all(`/sites/${site.id}/drives?$select=id,name`)).find((d) => d.name === config.library);
-      if (!drive) throw Error(`The SharePoint library "${config.library}" was not found.`);
-      base = `/drives/${drive.id}/root:/`;
-    };
-    return {
-      demo: false,
-      async start() {
-        await new Promise((ok, bad) => {
-          const s = document.createElement('script');
-          s.src = 'connected/vendor/msal-browser.min.js'; s.onload = ok;
-          s.onerror = () => bad(Error('The sign-in library could not be loaded.')); document.head.append(s);
-        });
-        app = new msal.PublicClientApplication({
-          auth: { clientId: config.clientId, authority: 'https://login.microsoftonline.com/' + config.tenantId, redirectUri: location.origin + location.pathname },
-          cache: { cacheLocation: 'sessionStorage' },
-        });
-        await app.initialize();
-        const back = await app.handleRedirectPromise();
-        const account = (back && back.account) || app.getActiveAccount() || app.getAllAccounts()[0];
-        if (!account) return null;
-        app.setActiveAccount(account);
-        await connect();
-        // The role only decides which buttons show. SharePoint permissions are what stop a write.
-        const roles = (account.idTokenClaims || {}).roles || [];
-        return { name: account.username.toLowerCase(), role: roles.includes('SuperUser') ? 'SuperUser' : roles.includes('Contributor') ? 'Contributor' : 'Viewer' };
-      },
-      signIn: async () => { await app.loginRedirect({ scopes }); return new Promise(() => {}); },
-      signOut: () => app.logoutRedirect(),
-      async list(folder) {
-        try {
-          const rows = await all(`${base}${folder}:/children?$select=name,eTag,lastModifiedBy&$top=200`);
-          return rows.map((r) => ({ path: `${folder}/${r.name}`, etag: r.eTag, author: author(r) }));
-        } catch (e) { if (e.status === 404) return []; throw e; }
-      },
-      async read(path) {
-        // The signed download link avoids a redirect that browsers block when a token is attached.
-        const raw = await json(base + path);
-        const response = await fetch(raw['@microsoft.graph.downloadUrl']);
-        if (!response.ok) throw new StoreError(explain(response.status), response.status);
-        return { data: await response.json(), etag: raw.eTag, author: author(raw) };
-      },
-      write: (path, body, etag) => call(`${base}${path}:/content${etag ? '' : '?@microsoft.graph.conflictBehavior=fail'}`, { method: 'PUT', headers: etag ? { 'If-Match': etag } : {}, body }),
-      remove: (path) => call(base + path, { method: 'DELETE' }),
-      open: async (path) => { const url = (await json(base + path)).webUrl; if (url.startsWith('https://')) location.href = url; },
-      async pullOffice365(account) {
-        const o365Scopes = ['Mail.Read', 'Chat.Read', 'Calendars.Read'];
-        const graphAll = async (path, limit, headers = {}) => {
-          const rows = [];
-          for (let next = path; next && rows.length < limit;) {
-            const page = await (await callWith(o365Scopes, next, { headers })).json();
-            rows.push(...(page.value || []));
-            next = page['@odata.nextLink'];
-          }
-          return rows.slice(0, limit);
-        };
-        return pullOffice365Graph(account, graphAll, today(), 90, newId);
-      },
-    };
-  }
+  const {
+    score, decide, factsByKeyword, checkFact, advise, ruleActions, factMark, actionMark, sheetFacts, opportunities, findLinks, linkWarning, newId, PARTS,
+  } = window.PlaybookLogic;
+  const Sources = window.PlaybookSources;
+  const EVERY = 5 * 60000;
 
   // ---- Screen helpers ----
 
@@ -581,7 +35,6 @@
   const card = (title, ...body) => el('section', { className: 'ci-card' }, title && el('h3', {}, title), ...body);
   const today = () => new Date().toISOString().slice(0, 10);
   const nice = (iso) => (iso ? new Date(iso.length === 10 ? iso + 'T12:00:00Z' : iso).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : 'not dated');
-  const newId = () => [...crypto.getRandomValues(new Uint8Array(8))].map((b) => b.toString(16).padStart(2, '0')).join('');
   const SYSTEMS = { outlook: 'Outlook', teams: 'Teams', calendar: 'Calendar', excel: 'Excel', clari: 'Clari', web: 'Public web', manual: 'Entered by hand' };
   const JOBS = { office365: 'Office 365 update', clari: 'Clari update', excel: 'Excel import', research: 'Company research', actions: 'Action suggestions', plan_pptx: 'PowerPoint plan', plan_docx: 'Word plan' };
   function toast(text) {
@@ -593,9 +46,18 @@
 
   // ---- State ----
 
-  let store, me;
-  const state = { view: 'playbook', slug: null, records: new Map(), proposals: [], jobs: [], error: '' };
-  let main, bar, timer, watching = false;
+  let config, store, me;
+  // What this page can read by itself. Anything missing is run by a worker, if the workspace has one.
+  const live = { office365: null, clari: null, claude: null, research: null };
+  const state = { view: 'playbook', slug: null, records: new Map(), proposals: [], jobs: [], error: '', updated: null, syncing: false, notes: [], microsoft: '' };
+  let main, bar, timer, watching = false, dirty = false, shown = '';
+
+  // Choices for this browser only. Never holds a key or a password.
+  const PREFIX = `playbook:${location.pathname}:`;
+  const settings = JSON.parse(localStorage.getItem(PREFIX + 'settings') || '{}');
+  const saveSettings = (changes) => { Object.assign(settings, changes); localStorage.setItem(PREFIX + 'settings', JSON.stringify(settings)); };
+  const isLocal = () => settings.mode === 'local' && config.mode === 'browser';
+  const autoOn = () => settings.auto ?? isLocal();
   const canEdit = () => me.role !== 'Viewer';
   const isSuper = () => me.role === 'SuperUser';
   const pendingFor = (slug) => state.proposals.filter((p) => p.account === slug);
@@ -608,7 +70,8 @@
     return read.filter(Boolean);
   }
 
-  async function refresh() {
+  /** `quiet` leaves the screen alone when nothing changed or someone is part-way through typing. */
+  async function refresh(quiet = false) {
     try {
       const [records, proposals, jobs] = await Promise.all(['approved', 'proposals', 'requests'].map(readAll));
       state.records = new Map(records.map((r) => [r.data.account.slug, r]));
@@ -616,10 +79,14 @@
         .sort((a, b) => (a.submitted_at < b.submitted_at ? 1 : -1));
       state.jobs = jobs.map((j) => j.data).sort((a, b) => (a.submitted_at < b.submitted_at ? 1 : -1));
       state.error = '';
-    } catch (e) { state.error = e.message; }
-    draw();
+      state.loaded = new Date();
+    } catch (e) { if (quiet) return; state.error = e.message; }
+    const now = JSON.stringify([[...state.records.values()].map((r) => r.etag), state.proposals.map((p) => p.etag), state.jobs, state.updated, state.notes, state.syncing]);
+    if (!quiet || (now !== shown && !typing())) draw();
+    shown = now;
     watch();
   }
+  const typing = () => dirty || (main.contains(document.activeElement) && /INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName));
 
   /** While a job is running, check for its result without redrawing under someone who is typing. */
   function watch() {
@@ -627,7 +94,7 @@
     const busy = state.jobs.some((j) => j.status === 'queued' || j.status === 'running');
     if (watching && !busy) toast(`${JOBS[state.jobs[0].type]}: ${state.jobs[0].message}`);
     watching = busy;
-    if (busy) timer = setTimeout(() => (main.contains(document.activeElement) && /INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName) ? watch() : refresh()), store.demo ? 900 : 8000);
+    if (busy) timer = setTimeout(() => (typing() ? watch() : refresh()), store.sample ? 900 : 8000);
   }
 
   async function ask(type, slug, upload = '') {
@@ -638,34 +105,134 @@
     await refresh();
   }
 
-  async function pullOffice365InBrowser(record) {
-    toast('Reading your Outlook, Teams chats and calendar...');
-    const { facts, notes } = await store.pullOffice365(record.account);
-    const slug = record.account.slug;
-    const known = new Set(record.facts.map(factKey));
-    for (const p of pendingFor(slug)) {
-      if (p.type === 'fact') known.add(factKey(p.payload));
-    }
+  // ---- Reading sources from this page ----
+
+  const send = (slug, type, payload, extra) => {
+    const id = newId();
+    return store.write(`proposals/${slug}--${id}.json`, JSON.stringify({ id, account: slug, type, payload, flags: [], advice: 'review', fingerprint: '', submitted_at: new Date().toISOString(), ...extra }));
+  };
+
+  /** Everything already approved, rejected or waiting, so nothing is suggested twice. */
+  async function knownMarks(record) {
+    const waiting = pendingFor(record.account.slug).map((p) => p.fingerprint);
+    return new Set([...await Promise.all(record.facts.map(factMark)), ...record.audit.map((a) => a.fingerprint), ...waiting].filter(Boolean));
+  }
+
+  async function sendFacts(record, facts, aboutAccount) {
+    const known = await knownMarks(record);
     let added = 0;
     for (const f of facts) {
-      const fp = factKey(f);
-      if (known.has(fp)) continue;
-      known.add(fp);
-      const flags = checkFact(f, record.account, record, today(), true);
-      const id = newId();
-      await store.write(`proposals/${slug}--${id}.json`, JSON.stringify({
-        id, account: slug, type: 'fact', payload: f, flags, advice: advise(flags), fingerprint: fp, submitted_at: new Date().toISOString(),
-      }));
+      const mark = await factMark(f);
+      if (known.has(mark)) continue;
+      known.add(mark);
+      const flags = checkFact(f, record.account, record, today(), aboutAccount);
+      await send(record.account.slug, 'fact', f, { flags, advice: advise(flags), fingerprint: mark });
       added += 1;
     }
-    const extra = notes.length ? ` (${notes.join('; ')})` : '';
-    toast(added ? `Office 365: ${added} items sent for approval.${extra}` : `Office 365: no new items found.${extra}`);
+    return added;
+  }
+
+  // A model words the same message differently each time, so messages it has read are not sent to it again.
+  const readKey = (slug) => `${PREFIX}read:${settings.mode || 'site'}:${slug}`;
+  const readBefore = (slug) => new Set(JSON.parse(localStorage.getItem(readKey(slug)) || '[]'));
+
+  async function pull(type, record, reader) {
+    const { account } = record, slug = account.slug;
+    if (type === 'actions') {
+      const known = await knownMarks(record);
+      const titles = new Set(record.actions.map((a) => a.title.toLowerCase()));
+      let added = 0;
+      for (const a of [...ruleActions(record, today()), ...(live.claude ? await live.claude.actions(record) : [])]) {
+        const mark = await actionMark(a);
+        if (known.has(mark) || titles.has(a.title.toLowerCase())) continue;
+        known.add(mark);
+        await send(slug, 'action', a, { fingerprint: mark });
+        added += 1;
+      }
+      return { added, notes: [] };
+    }
+    const found = type === 'research' ? await live.research.research(account) : await live[type].pull(account, reader);
+    const facts = [...found.facts], notes = [...found.notes];
+    let read = null;
+    if (found.messages && live.claude) {
+      read = readBefore(slug);
+      const fresh = found.messages.filter((m) => !read.has(m.id));
+      const { facts: said, dropped } = await live.claude.extract(account, fresh);
+      facts.push(...said);
+      if (dropped) notes.push(`Discarded ${dropped} suggestions the messages did not support`);
+      fresh.forEach((m) => read.add(m.id));
+    } else if (found.messages) facts.push(...factsByKeyword(found.messages));
+    const added = await sendFacts(record, facts, type !== 'research');
+    if (read) localStorage.setItem(readKey(slug), JSON.stringify([...read].slice(-1000)));
+    return { added, notes };
+  }
+
+  /** Runs a job here if this page has the source, on the worker if there is one, or explains what to connect. */
+  async function run(type, slug) {
+    const here = type === 'actions' ? live.claude || !store.worker : live[type];
+    if (here) {
+      toast(`${JOBS[type]} started`);
+      const { added, notes } = await pull(type, state.records.get(slug).data);
+      await refresh();
+      toast([added ? `${added} new ${added === 1 ? 'item' : 'items'} waiting for approval` : 'Nothing new was found', ...notes].join('. '));
+    } else if (type === 'office365' && store.ms) {
+      if (confirm('Microsoft will ask you to let this page read your mail, chats and calendar. Continue?')) await store.ms.allowMail();
+    } else if (store.worker) await ask(type, slug);
+    else { show('connections'); toast(`Connect ${{ office365: 'Microsoft 365', clari: 'Clari', research: 'Claude' }[type]} first`); }
+  }
+
+  /** Reads every connected account system for every customer account. */
+  async function syncAll() {
+    if (state.syncing || !canEdit() || !(live.office365 || live.clari)) return;
+    state.syncing = true;
+    state.notes = [];
+    let added = 0;
+    try {
+      await refresh(true);
+      const reader = live.office365 && live.ms ? live.ms.reader() : undefined;
+      for (const type of ['office365', 'clari']) {
+        if (!live[type]) continue;
+        for (const slug of [...state.records.keys()]) {
+          const record = state.records.get(slug).data;
+          if (type === 'clari' && !(record.account.clari_opportunities || []).length) continue;
+          try {
+            const result = await pull(type, record, reader);
+            added += result.added;
+            state.notes.push(...result.notes);
+          } catch (e) {
+            state.notes.push(`${SOURCES[type]}: ${e.message}`);
+            if (e.status === 401) break;
+          }
+        }
+      }
+      state.notes = [...new Set(state.notes)];
+      state.updated = new Date();
+    } finally { state.syncing = false; }
+    await refresh(true);
+    if (added) toast(`${added} new ${added === 1 ? 'item' : 'items'} waiting for approval`);
+  }
+
+  function startClock() {
+    setInterval(() => {
+      if (document.hidden || state.syncing) return;
+      if (autoOn() && (live.office365 || live.clari) && !store.sample && Date.now() - (state.updated || 0) >= EVERY) syncAll();
+      else if (store.shared || isLocal()) refresh(true);
+    }, 30000);
+  }
+
+  /** A super-user's own entry needs no second approval, but is still recorded in the history. */
+  async function submit(slug, type, payload) {
+    if (!isSuper()) return propose(slug, type, payload);
+    const path = `approved/${slug}.json`, current = await store.read(path);
+    const mark = type === 'fact' ? await factMark(payload) : '';
+    const next = decide(current.data, { id: newId(), type, payload, author: me.name, fingerprint: mark }, 'approved', me.name, new Date().toISOString(), 'Entered by a super-user');
+    await store.write(path, JSON.stringify(next, null, 1), current.etag);
+    toast('Saved');
     await refresh();
   }
 
   async function propose(slug, type, payload) {
-    const id = newId();
-    await store.write(`proposals/${slug}--${id}.json`, JSON.stringify({ id, account: slug, type, payload, flags: [], advice: 'review', fingerprint: '', submitted_at: new Date().toISOString() }));
+    await send(slug, type, payload);
     toast('Sent for approval');
     await refresh();
   }
@@ -708,47 +275,166 @@
       el('b', {}, result.band), muted(`Based on ${result.coverage}% of the inputs`));
   }
 
+  const plural = (n, one, many = one + 's') => `${n.toLocaleString()} ${n === 1 ? one : many}`;
+  const openAccount = (slug, name) => el('button', { type: 'button', className: 'ci-link', on: { click: () => { state.slug = slug; show('account'); } } }, name);
+  const table = (label, heads, rows) => el('div', { className: 'ci-scroll', tabIndex: 0, role: 'region', ariaLabel: label },
+    el('table', { className: 'ci-table' }, el('thead', {}, el('tr', {}, heads.map((h) => el('th', { scope: 'col' }, h)))), el('tbody', {}, rows.map((r) => el('tr', {}, r.map((c) => el('td', {}, c)))))));
+  const clock = (d) => d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+
+  function freshness() {
+    const connected = live.office365 || live.clari;
+    if (store.sample) return muted('Sample data. Start your own workspace under Connections to use real accounts.');
+    if (state.syncing) return muted('Reading your connected accounts...');
+    if (!connected) return muted(store.shared ? `Showing shared data as of ${clock(state.loaded || new Date())}. Checks for changes every 30 seconds.` : 'Nothing is connected yet, so this shows only what you enter or import.');
+    return muted(`${state.updated ? `Last read at ${clock(state.updated)}. ` : ''}${autoOn() ? 'Refreshes every 5 minutes while this page is open.' : 'Automatic refresh is off.'}`);
+  }
+
+  function linkMap(records, links) {
+    const svg = (tag, props, ...children) => { const n = document.createElementNS('http://www.w3.org/2000/svg', tag); for (const [k, v] of Object.entries(props)) n.setAttribute(k, v); n.append(...children); return n; };
+    const nodes = records.filter((r) => links.some((l) => l.from === r.account.slug || l.to === r.account.slug)).slice(0, 24);
+    const at = new Map(nodes.map((r, i) => { const a = (2 * Math.PI * i) / nodes.length - Math.PI / 2; return [r.account.slug, [360 + 210 * Math.cos(a), 180 + 125 * Math.sin(a)]]; }));
+    return svg('svg', { viewBox: '0 0 720 360', class: 'ci-map', role: 'img', 'aria-label': 'Map of linked accounts. The same links are listed below.' },
+      ...links.filter((l) => at.has(l.from) && at.has(l.to)).map((l) => {
+        const [x1, y1] = at.get(l.from), [x2, y2] = at.get(l.to);
+        return svg('line', { x1, y1, x2, y2, class: linkWarning(l, records, today()) ? 'ci-edge warn' : l.confirmed ? 'ci-edge' : 'ci-edge maybe' });
+      }),
+      ...nodes.map((r) => {
+        const [x, y] = at.get(r.account.slug), s = score(r, today()), name = r.account.name;
+        return svg('g', { class: `ci-node ci-${s.band.split(' ')[0]}` }, svg('circle', { cx: x, cy: y, r: 23 }), svg('text', { x, y: y + 5, class: 'ci-num' }, s.value === null ? '?' : String(s.value)),
+          svg('text', { x, y: y + 41, class: 'ci-name' }, name.length > 24 ? name.slice(0, 23) + '…' : name));
+      }));
+  }
+
+  function linkForm(records) {
+    const choose = (label, options) => el('label', {}, label, el('select', { name: label }, options.map(([value, text]) => el('option', { value }, text))));
+    const names = records.map((r) => [r.account.slug, r.account.name]);
+    const from = choose('Account', names), kind = choose('Relationship', ['Depends on', 'Shares capacity with', 'Shares people with', 'Related to'].map((k) => [k, k])), to = choose('Other account', names);
+    to.querySelector('select').selectedIndex = 1;
+    const note = el('input', { maxLength: 300, placeholder: 'For example, both need the same Frankfurt hall' });
+    const value = (node) => node.querySelector('select').value;
+    return el('div', { className: 'ci-row ci-form' }, from, kind, to, el('label', { className: 'ci-wide' }, 'Why', note), button('Add link', async () => {
+      if (value(from) === value(to)) throw Error('Choose two different accounts');
+      await saveLink(value(from), value(to), value(kind), note.value.trim());
+    }, ''));
+  }
+  const nameOf = (slug) => state.records.get(slug)?.data.account.name || slug;
+  const saveLink = (from, to, kind, note) => submit(from, 'link', { id: newId(), to, kind, note, title: `${nameOf(from)}: ${kind.toLowerCase()} ${nameOf(to)}` });
+
   function dashboard() {
-    const list = [...state.records.values()].map((r) => r.data).map((r) => ({ r, s: score(r, today()) }))
-      .sort((a, b) => (a.s.value ?? 101) - (b.s.value ?? 101));
-    const open = list.flatMap(({ r }) => r.actions).filter((a) => a.status !== 'Done');
-    return [
-      el('div', { className: 'ci-row ci-split' },
-        el('div', {}, el('h2', {}, 'Account dashboard'), muted('Approved information only. Accounts needing the most attention come first.')),
-        isSuper() && button('Add account', addAccount, '')),
-      el('div', { className: 'ci-grid' }, list.map(({ r, s }) => {
+    const records = [...state.records.values()].map((r) => r.data);
+    const list = records.map((r) => ({ r, s: score(r, today()) })).sort((a, b) => (a.s.value ?? 101) - (b.s.value ?? 101));
+    const head = el('div', { className: 'ci-row ci-split' },
+      el('div', {}, el('h2', {}, 'Overview'), freshness()),
+      el('div', { className: 'ci-row' }, (live.office365 || live.clari) && !store.sample && canEdit() && button('Refresh now', syncAll),
+        isSuper() && button('Import accounts', () => pickFile((file) => importAccounts(file))), isSuper() && button('Add account', () => accountForm(), '')));
+    if (!list.length) return [head, card('No accounts yet', muted(isSuper() ? 'Add an account, or import a spreadsheet with an Account column to create several at once.' : 'A super-user needs to add the first account.'))];
+    const open = records.flatMap((r) => r.actions).filter((a) => a.status !== 'Done');
+    const overdue = open.filter((a) => a.due && a.due < today()).length;
+    const deals = opportunities(records, today()), links = findLinks(records);
+    const mw = deals.reduce((a, d) => a + d.mw, 0), money = deals.reduce((a, d) => a + d.money, 0);
+    const tile = (value, label, alarm) => el('div', { className: 'ci-tile' }, el('b', { className: alarm ? 'ci-error' : '' }, value), el('span', {}, label));
+    const linksOf = (slug) => links.filter((l) => l.confirmed && (l.from === slug || l.to === slug)).length;
+    const attention = list.filter(({ s }) => s.value !== null && s.value < 55).length;
+    const order = [...links].sort((a, b) => Boolean(linkWarning(b, records, today())) - Boolean(linkWarning(a, records, today())) || b.confirmed - a.confirmed);
+    return [head,
+      el('div', { className: 'ci-tiles' }, tile(String(list.length), list.length === 1 ? 'account' : 'accounts'), tile(String(attention), 'need attention', attention),
+        tile(String(deals.length), deals.length === 1 ? 'opportunity' : 'opportunities'), mw ? tile(`${Number(mw.toFixed(1))} MW`, 'in opportunities') : null,
+        money ? tile(money.toLocaleString(undefined, { notation: 'compact', maximumFractionDigits: 1 }), 'total value, currencies not converted') : null,
+        tile(String(overdue), overdue === 1 ? 'overdue action' : 'overdue actions', overdue), tile(String(state.proposals.length), 'waiting for approval')),
+      card('Accounts', table('Accounts', ['Account', 'Relationship', 'Opportunities', 'Linked accounts', 'Next action', 'Waiting'], list.map(({ r, s }) => {
         const next = r.actions.filter((a) => a.status !== 'Done').sort((a, b) => ((a.due || '9') < (b.due || '9') ? -1 : 1))[0];
-        const waiting = pendingFor(r.account.slug).length;
-        return card(r.account.name, scoreBlock(s),
-          el('p', {}, next ? `Next: ${next.title}${next.due ? `, due ${nice(next.due)}` : ''}` : 'No open actions'),
-          next && next.due && next.due < today() && el('p', {}, el('span', { className: 'badge red' }, 'Overdue')),
-          waiting ? muted(`${waiting} updates waiting for approval`) : null,
-          button('Open account', () => { state.slug = r.account.slug; show('account'); }));
-      })),
-      list.length ? muted(`${list.length} accounts, ${open.length} open actions, ${open.filter((a) => a.due && a.due < today()).length} overdue`)
-        : card('No accounts yet', muted(isSuper() ? 'Add an account to start.' : 'A super-user needs to add the first account.')),
+        return [openAccount(r.account.slug, r.account.name), el('span', { className: `ci-${s.band.split(' ')[0]}` }, el('b', {}, s.value === null ? 'TBD' : String(s.value)), ` ${s.band}`),
+          String(deals.filter((d) => d.slug === r.account.slug).length), String(linksOf(r.account.slug)),
+          next ? el('span', {}, next.title, next.due ? el('span', { className: next.due < today() ? 'ci-sub ci-error' : 'ci-sub' }, `${next.due < today() ? 'Overdue since' : 'Due'} ${nice(next.due)}`) : null) : 'None',
+          String(pendingFor(r.account.slug).length)];
+      }))),
+      card('Opportunities', deals.length ? table('Opportunities', ['Opportunity', 'Account', 'Details', 'Due', 'Owner', 'Last confirmed'], deals.map((d) => [
+        el('b', {}, d.fact.title), openAccount(d.slug, d.account), d.fact.value || 'No details', d.fact.due ? el('span', { className: d.late ? 'ci-error' : '' }, nice(d.fact.due)) : 'Not set', d.fact.owner || 'Not set',
+        el('span', {}, nice(d.fact.observed_on), el('span', { className: d.stale ? 'ci-sub ci-error' : 'ci-sub' }, `${SYSTEMS[d.fact.source.system]}${d.stale ? ', may be out of date' : ''}`)),
+      ])) : muted('No approved opportunities yet. They come from Clari, spreadsheets, messages or your own entries.')),
+      list.length > 1 ? card('Links between accounts', links.length ? [linkMap(records, links),
+        muted('Solid lines are confirmed. Dashed lines are suggested from approved data. Red lines need attention. The number is the relationship score.'),
+        ...order.slice(0, 40).map((l) => {
+          const warning = linkWarning(l, records, today());
+          return el('div', { className: 'ci-item' }, openAccount(l.from, nameOf(l.from)), ` ${l.confirmed ? l.kind.toLowerCase() : 'may be linked to'} `, openAccount(l.to, nameOf(l.to)), ' ',
+            !l.confirmed && el('span', { className: 'badge' }, 'Suggested'), el('p', {}, l.confirmed ? l.note || 'No reason given' : l.why.join('. ')), warning && el('p', { className: 'ci-flag block' }, warning),
+            canEdit() && el('div', { className: 'ci-row' }, l.confirmed ? button('Remove link', () => submit(l.from, 'link', { id: l.id, to: l.to, removed: true, title: `Remove link: ${nameOf(l.from)} and ${nameOf(l.to)}` }))
+              : button('Confirm link', () => saveLink(l.from, l.to, l.kind, l.why.join('. ').slice(0, 300)))));
+        }), order.length > 40 && muted(`${order.length - 40} more suggested links are not shown.`)] : muted('No links found yet. Add one below, or they are suggested when accounts share a location, an owner or a contact.'),
+      canEdit() && linkForm(records)) : null,
     ];
   }
 
-  async function addAccount() {
-    const field = (label, name, hint) => el('label', {}, label, el('input', { name, placeholder: hint, maxLength: 300 }));
-    const form = el('form', { className: 'ci-grid' }, field('Account name', 'name', 'Contoso'), field('Other names, separated by commas', 'aliases', ''),
-      field('Website or email domains', 'domains', 'contoso.com'), field('Clari opportunity IDs', 'clari', ''),
+  function pickFile(run) {
+    const input = el('input', { type: 'file', accept: '.xlsx,.csv' });
+    input.addEventListener('change', async () => { try { if (input.files[0]) await run(input.files[0]); } catch (e) { toast(e.message); } });
+    input.click();
+  }
+
+  const slugOf = (name) => name.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 60).replace(/^-+|-+$/g, '');
+  const newRecord = (account) => JSON.stringify({ account, facts: [], actions: [], links: [], playbook: null, history: [], audit: [] }, null, 1);
+
+  /** Creates the accounts named in a spreadsheet, then sends each row for approval under its account. */
+  async function importAccounts(file) {
+    const { items, notes } = sheetFacts(await Sources.readSheets(file), file.name, config.rules);
+    const groups = Map.groupBy(items.filter((i) => slugOf(i.account)), (i) => slugOf(i.account));
+    if (!groups.size) throw Error('The file needs an Account column with at least one account name.');
+    const fresh = [...groups.keys()].filter((slug) => !state.records.has(slug));
+    if (!confirm(`Import ${plural(items.length, 'row')} for ${plural(groups.size, 'account')}?${fresh.length ? ` This adds ${plural(fresh.length, 'new account')}.` : ''}`)) return;
+    for (const slug of fresh) await store.write(`approved/${slug}.json`, newRecord({ slug, name: groups.get(slug)[0].account, aliases: [], domains: [], clari_opportunities: [] }));
+    await refresh();
+    let added = 0;
+    for (const [slug, rows] of groups) added += await sendFacts(state.records.get(slug).data, rows.map((r) => r.fact), true);
+    await refresh();
+    toast([`${plural(added, 'item')} waiting for approval`, ...notes].join('. '));
+  }
+
+  function accountForm(entry) {
+    const old = entry ? entry.data.account : { name: '', aliases: [], domains: [], clari_opportunities: [] };
+    const field = (label, name, hint, value) => el('label', {}, label, el('input', { name, placeholder: hint, maxLength: 1000, value }));
+    const form = el('form', { className: 'ci-grid' }, field('Account name', 'name', 'Contoso', old.name), field('Other names, separated by commas', 'aliases', '', old.aliases.join(', ')),
+      field('Website or email domains', 'domains', 'contoso.com', old.domains.join(', ')), field('Clari opportunity IDs, separated by commas', 'clari', '', old.clari_opportunities.join(', ')),
       el('div', { className: 'ci-row' }, el('button', { className: 'btn small' }, 'Save account'), button('Cancel', () => draw())));
     const split = (name) => form.elements[name].value.split(',').map((x) => x.trim()).filter(Boolean);
     form.addEventListener('submit', async (event) => {
       event.preventDefault();
-      const name = form.elements.name.value.trim();
-      const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 60).replace(/^-+|-+$/g, '');
-      if (!slug) { toast('Enter an account name'); return; }
+      const name = form.elements.name.value.trim(), slug = entry ? old.slug : slugOf(name);
+      if (!slug || !name) { toast('Enter an account name'); return; }
+      const details = { slug, name, aliases: split('aliases'), domains: split('domains'), clari_opportunities: split('clari') };
       try {
-        await store.write(`approved/${slug}.json`, JSON.stringify({ account: { slug, name, aliases: split('aliases'), domains: split('domains'), clari_opportunities: split('clari') }, facts: [], actions: [], playbook: null, history: [], audit: [] }, null, 1));
-        toast(`${name} added`);
+        if (entry) {
+          const next = structuredClone(entry.data);
+          next.account = details;
+          next.audit.push({ proposal: newId(), decision: 'approved', type: 'account', by: me.name, at: new Date().toISOString(), reason: '', title: 'Account details changed' });
+          await store.write(`approved/${slug}.json`, JSON.stringify(next, null, 1), entry.etag);
+        } else await store.write(`approved/${slug}.json`, newRecord(details));
+        toast(`${name} saved`);
         await refresh();
-      } catch (e) { toast(e.status === 409 ? 'An account with that name already exists' : e.message); }
+      } catch (e) { toast(!entry && e.status === 409 ? 'An account with that name already exists' : e.message); }
     });
-    main.prepend(card('Add account', form));
+    main.prepend(card(entry ? 'Account details' : 'Add account', form));
     form.elements.name.focus();
+    window.scrollTo(0, 0);
+  }
+
+  function factForm(slug) {
+    const kinds = { opportunity: 'Opportunity', person: 'Stakeholder', risk: 'Risk', commitment: 'Commitment', interaction: 'Meeting or call' };
+    const kind = el('select', {}, Object.entries(kinds).map(([value, text]) => el('option', { value }, text)));
+    const severity = el('select', {}, ['High', 'Medium', 'Low'].map((x) => el('option', { value: x, selected: x === 'Medium' }, x)));
+    const senior = el('input', { type: 'checkbox' }), title = el('input', { maxLength: 200 }), value = el('input', { maxLength: 500 }), due = el('input', { type: 'date' }), owner = el('input', { maxLength: 120 });
+    const only = [[el('label', {}, 'Severity', severity), 'risk'], [el('label', {}, 'Director or above', senior), 'person'], [el('label', {}, 'Due or close date', due), 'opportunity commitment risk'], [el('label', {}, 'Owner', owner), 'opportunity commitment risk']];
+    const fit = () => only.forEach(([node, when]) => { node.hidden = !when.split(' ').includes(kind.value); });
+    kind.addEventListener('change', fit);
+    fit();
+    return el('div', { className: 'ci-row ci-form' }, el('label', {}, 'Type', kind), el('label', {}, 'Name', title), el('label', { className: 'ci-wide' }, 'Details, such as stage, MW or role', value), only.map(([n]) => n), button('Save', async () => {
+      if (!title.value.trim()) { title.focus(); throw Error('Enter a name'); }
+      const has = (i) => !only[i][0].hidden;
+      await submit(slug, 'fact', {
+        id: newId(), kind: kind.value, key: title.value.trim().toLowerCase().split(/\s+/).join(' ').slice(0, 120), title: title.value.trim(), value: value.value.trim(), excerpt: '', sentiment: null,
+        severity: has(0) ? severity.value : null, senior: has(1) && senior.checked, due: (has(2) && due.value) || null, owner: has(3) ? owner.value.trim() : '', observed_on: today(),
+        source: { system: 'manual', label: `Entered by ${me.name}`.slice(0, 300), url: '' },
+      });
+    }, ''));
   }
 
   const factLine = (f) => el('div', { className: 'ci-item' }, el('b', {}, f.title), ' ',
@@ -769,39 +455,47 @@
         button('Send progress update', () => propose(slug, 'action_update', { id: a.id, title: a.title, status: status.value, owner: owner.value.trim(), outcome: outcome.value.trim() }))));
   }
 
+  async function importInto(file, record) {
+    // The worker reads its own copy, so an import works the same with or without this page's reader.
+    if (store.worker) {
+      if (!/\.xlsx$/i.test(file.name)) throw Error('Choose an .xlsx file');
+      if (file.size > 10485760) throw Error('The file is larger than 10 MB.');
+      const path = `uploads/${newId()}.xlsx`;
+      await store.write(path, file);
+      return ask('excel', record.account.slug, path);
+    }
+    const { items, notes } = sheetFacts(await Sources.readSheets(file), file.name, config.rules);
+    const ours = items.filter((i) => !i.account || window.PlaybookLogic.mentionedIn(record.account, i.account));
+    if (ours.length < items.length) notes.push(`Skipped ${plural(items.length - ours.length, 'row')} about other accounts`);
+    const added = await sendFacts(record, ours.map((i) => i.fact), true);
+    await refresh();
+    toast([`${plural(added, 'item')} waiting for approval`, ...notes].join('. '));
+  }
+
   function account() {
     const entry = state.records.get(state.slug);
     if (!entry) return [card('Account not found', button('Back to dashboard', () => show('dashboard')))];
     const r = entry.data, slug = state.slug, s = score(r, today());
-    const picker = el('input', { type: 'file', accept: '.xlsx', hidden: true, on: { change: async () => {
-      const file = picker.files[0];
-      if (!file) return;
-      try {
-        if (file.size > 10485760) throw Error('The file is larger than 10 MB.');
-        const path = `uploads/${newId()}.xlsx`;
-        await store.write(path, file);
-        await ask('excel', slug, path);
-      } catch (e) { toast(e.message); }
-    } } });
     const groups = [['person', 'Stakeholders'], ['opportunity', 'Opportunities'], ['commitment', 'Commitments'], ['risk', 'Risks'], ['interaction', 'Recent contact'], ['news', 'Company news'], ['metric', 'Metrics'], ['profile', 'Company profile']]
       .map(([kind, title]) => [title, r.facts.filter((f) => f.kind === kind).sort((a, b) => ((a.observed_on || '') < (b.observed_on || '') ? 1 : -1))]).filter(([, f]) => f.length);
     const jobs = state.jobs.filter((j) => j.account === slug).slice(0, 6);
     const waiting = pendingFor(slug).length;
     return [
       el('div', { className: 'ci-row ci-split' }, el('div', {}, el('h2', {}, r.account.name), muted(waiting ? `${waiting} updates waiting for approval` : 'Nothing waiting for approval')),
-        el('div', { className: 'ci-row' }, button('Open in Playbook', () => openInPlaybook(r), ''),
+        el('div', { className: 'ci-row' }, isSuper() && button('Edit details', () => accountForm(entry)), button('Open in Playbook', () => openInPlaybook(r), ''),
           canEdit() && button('Share current Playbook', async () => {
             if ((D.op.customer || '').trim().toLowerCase() !== r.account.name.toLowerCase()) throw Error(`The Playbook tabs are not about ${r.account.name}. Open this account in the Playbook first.`);
             await propose(slug, 'playbook', structuredClone(D));
           }))),
       canEdit() && card('Update this account', muted('New information waits for a super-user before it appears here.'),
-        el('div', { className: 'ci-row' }, button('Research the company', () => ask('research', slug), ''), button('Update from my Office 365', () => (store.pullOffice365 ? pullOffice365InBrowser(r) : ask('office365', slug))),
-          button('Update from Clari', () => ask('clari', slug)), button('Import Excel report', () => picker.click()), picker, button('Suggest actions', () => ask('actions', slug)))),
-      canEdit() && card('Account plan', muted('Uses approved information only.'), el('div', { className: 'ci-row' },
-        button('Create PowerPoint', () => ask('plan_pptx', slug)), button('Create Word document', () => ask('plan_docx', slug)))),
+        el('div', { className: 'ci-row' }, button('Research the company', () => run('research', slug), ''), button('Update from my Office 365', () => run('office365', slug)),
+          button('Update from Clari', () => run('clari', slug)), button('Import spreadsheet', () => pickFile((file) => importInto(file, r))), button('Suggest actions', () => run('actions', slug)))),
+      canEdit() && card('Add information yourself', factForm(slug)),
+      canEdit() && card('Account plan', store.worker ? [muted('Uses approved information only.'), el('div', { className: 'ci-row' },
+        button('Create PowerPoint', () => ask('plan_pptx', slug)), button('Create Word document', () => ask('plan_docx', slug)))] : muted('PowerPoint and Word plans are made by the installed Playbook, or by a shared worker once your data is in SharePoint.')),
       jobs.length ? card('Recent activity', jobs.map((j) => el('div', { className: 'ci-item' }, el('b', {}, JOBS[j.type]), ' ',
         el('span', { className: `badge ${j.status === 'failed' ? 'red' : j.status === 'done' ? 'green' : 'blue'}` }, { queued: 'Waiting', running: 'Running', done: 'Done', failed: 'Failed' }[j.status]),
-        el('p', {}, j.message || (store.demo ? 'Working on it.' : 'Waiting for the Playbook worker on your computer.')), j.result && button('Download', () => store.open(j.result))))) : null,
+        el('p', {}, j.message || (store.sample ? 'Working on it.' : 'Waiting for the Playbook worker on your computer.')), j.result && button('Download', () => store.open(j.result))))) : null,
       el('div', { className: 'ci-grid' },
         card('Relationship score', scoreBlock(s), Object.entries(PARTS).map(([k, name]) => el('div', { className: 'ci-meter' }, el('span', {}, name),
           el('span', { className: 'ci-track' }, el('i', { style: `width:${s.parts[k] || 0}%` })), el('span', {}, s.parts[k] === null ? 'No data' : String(s.parts[k]))))),
@@ -818,6 +512,7 @@
     if (p.type === 'fact') return factLine(x);
     if (p.type === 'action') return el('div', { className: 'ci-item' }, el('b', {}, x.title), el('p', {}, x.why), muted(`${x.priority} priority${x.due ? `, due ${nice(x.due)}` : ''}`));
     if (p.type === 'action_update') return el('div', { className: 'ci-item' }, el('b', {}, x.title || 'Action'), el('p', {}, `Status: ${x.status}. Owner: ${x.owner || 'none'}. Outcome: ${x.outcome || 'none'}.`));
+    if (p.type === 'link') return el('div', { className: 'ci-item' }, el('b', {}, x.title), x.note && el('p', {}, x.note));
     return el('div', { className: 'ci-item' }, el('b', {}, 'Shared Playbook'), el('p', {}, `${(x.sites || []).length} sites, ${(x.tasks || []).length} tasks, ${(x.risks || []).length} risks, ${(x.people || []).length} people. Replaces the shared Playbook for this account.`));
   }
 
@@ -847,15 +542,16 @@
 
   function draw() {
     bar.replaceChildren(
-      ...[['playbook', 'Playbook'], ['dashboard', 'Account dashboard'], ['approvals', 'Approvals']].map(([view, name]) => {
+      ...[['playbook', 'Playbook'], ['dashboard', 'Overview'], ['approvals', 'Approvals'], ...(config.mode === 'browser' || store.ms ? [['connections', 'Connections']] : [])].map(([view, name]) => {
         const tab = el('button', { type: 'button', className: 'ci-tab', on: { click: () => show(view) } }, name, view === 'approvals' && state.proposals.length ? el('span', { className: 'ci-count' }, String(state.proposals.length)) : null);
         if (state.view === view || (view === 'dashboard' && state.view === 'account')) tab.setAttribute('aria-current', 'page');
         return tab;
       }),
-      el('span', { className: 'ci-space' }), store.demo ? el('span', { className: 'badge' }, 'Demo, sample data') : '',
-      el('span', { className: 'ci-muted' }, `${me.name} (${me.role === 'SuperUser' ? 'super-user' : me.role.toLowerCase()})`), button('Sign out', () => store.signOut()));
+      el('span', { className: 'ci-space' }), store.sample ? el('span', { className: 'badge' }, 'Sample data') : (live.office365 || live.clari) && autoOn() ? el('span', { className: 'badge green' }, 'Live') : '',
+      el('span', { className: 'ci-muted' }, `${me.name} (${me.role === 'SuperUser' ? 'super-user' : me.role.toLowerCase()})`), button(config.mode === 'browser' && !store.shared ? 'Switch workspace' : 'Sign out', leave));
+    dirty = false;
     if (state.view === 'playbook') return;
-    const body = state.error ? [card('The dashboard could not load', el('p', { className: 'ci-error' }, state.error), button('Try again', refresh))] : { dashboard, account, approvals }[state.view]();
+    const body = state.error ? [card('The dashboard could not load', el('p', { className: 'ci-error' }, state.error), button('Try again', refresh))] : { dashboard, account, approvals, connections }[state.view]();
     main.replaceChildren(...body.flat(3).filter(Boolean));
   }
 
@@ -874,25 +570,189 @@
     document.body.classList.remove('ci-locked');
     bar = el('div', { className: 'ci-bar', role: 'navigation', ariaLabel: 'Workspace' });
     main = el('main', { id: 'ci-app' }, muted('Loading accounts...'));
+    main.addEventListener('input', () => { dirty = true; });
     document.body.prepend(bar, main);
     show('dashboard');
     main.replaceChildren(muted('Loading accounts...'));
-    refresh();
+    startClock();
+    return refresh().then(() => { if (autoOn() && !store.sample) return syncAll(); }).catch((e) => toast(e.message));
+  }
+
+  function gate(message, ...body) {
+    document.querySelector('.ci-login')?.remove();
+    document.body.append(el('div', { className: 'ci-login', role: 'dialog', ariaLabel: 'Start' }, el('div', {}, el('h1', {}, 'Multi-Site Opportunity Playbook'), ...body.filter(Boolean),
+      el('p', { className: 'ci-error', role: 'alert' }, message))));
+    document.querySelector('.ci-login button')?.focus();
+  }
+  const say = (text) => el('p', { className: 'ci-muted' }, text);
+  const big = (text, run, kind = '') => {
+    const node = el('button', { type: 'button', className: `btn ${kind}` }, text);
+    node.addEventListener('click', async () => {
+      node.disabled = true;
+      try { await run(); } catch (e) { const alert = document.querySelector('.ci-login .ci-error'); if (alert) alert.textContent = e.message; node.disabled = false; }
+    });
+    return node;
+  };
+  const roles = () => el('select', {}, el('option', { value: 'superuser' }, 'Super-user: reviews and approves'), el('option', { value: 'contributor' }, 'Contributor: adds information'), el('option', { value: 'viewer' }, 'Viewer: reads only'));
+
+  /** The first screen of the browser version. */
+  function welcome(message = '') {
+    const role = roles();
+    gate(message, say('Connect your own accounts and build a live view. Your data is kept in this browser, or in your SharePoint site if you add one.'),
+      big(localStorage.getItem(PREFIX + 'started') ? 'Open my workspace' : 'Start my workspace', () => { saveSettings({ mode: 'local' }); return boot(); }),
+      settings.microsoft?.siteHost && big('Open my SharePoint workspace', () => { saveSettings({ mode: 'sharepoint' }); return boot(); }, 'secondary'),
+      say('Or look around with made-up accounts first.'), el('label', {}, 'Try it as', role),
+      big('Explore sample data', () => { saveSettings({ mode: 'sample' }); sessionStorage.setItem(PREFIX + 'role', role.value); return boot(); }, 'secondary'));
   }
 
   function login(message = '') {
-    const role = store && store.demo && el('select', {}, el('option', { value: 'superuser' }, 'Super-user: reviews and approves'), el('option', { value: 'contributor' }, 'Contributor: adds information'), el('option', { value: 'viewer' }, 'Viewer: reads only'));
-    const error = el('p', { className: 'ci-error', role: 'alert' }, message);
-    const go = el('button', { type: 'button', className: 'btn' }, role ? 'Enter the demo' : 'Sign in with Microsoft');
-    go.addEventListener('click', async () => {
-      go.disabled = true;
-      try { enter(await store.signIn(role ? role.value : undefined)); } catch (e) { error.textContent = e.message; go.disabled = false; }
-    });
-    document.querySelector('.ci-login')?.remove();
-    document.body.append(el('div', { className: 'ci-login', role: 'dialog', ariaLabel: 'Sign in' }, el('div', {}, el('h1', {}, 'Multi-Site Opportunity Playbook'),
-      el('p', { className: 'ci-muted' }, role ? 'Demo mode uses sample data and a pretend sign-in. Nothing leaves this computer.' : 'Use your work account. Your organisation decides who has access.'),
-      role && el('label', {}, 'Try it as', role), store && go, message && error, !message && error)));
-    if (store) go.focus();
+    const role = store && store.sample && roles();
+    gate(message, say(role ? 'Demo mode uses sample data and a pretend sign-in. Nothing leaves this computer.' : 'Use your work account. Your organisation decides who has access.'),
+      role && el('label', {}, 'Try it as', role),
+      store && big(role ? 'Enter the demo' : 'Sign in with Microsoft', async () => enter(await store.signIn(role ? role.value : undefined))),
+      config?.mode === 'browser' && big('Use a different workspace', () => { saveSettings({ mode: '' }); location.reload(); }, 'secondary'));
+  }
+
+  async function leave() {
+    if (config.mode === 'browser') { saveSettings({ mode: '' }); if (!store.shared) { location.reload(); return; } }
+    await store.signOut();
+  }
+
+  // ---- Connections ----
+
+  const GUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+  const status = (on, text) => el('span', { className: `badge ${on ? 'green' : ''}` }, text || (on ? 'Connected' : 'Not connected'));
+
+  function microsoftCard() {
+    if (live.office365) return card('Microsoft 365', el('p', {}, status(true), ` ${state.microsoft}`), muted('Reads your mail, Teams chats and calendar for messages that name your accounts. Items marked private or confidential are skipped.'),
+      el('div', { className: 'ci-row' }, button('Refresh now', syncAll), isLocal() && button('Disconnect', () => live.ms.signOut())));
+    if (store.ms) return card('Microsoft 365', el('p', {}, status(true, 'Signed in'), ' Mail, chats and calendar are not connected.'), muted('Facts found in your messages go to the shared approval list, where your team can see them.'), button('Connect mail, chats and calendar', () => store.ms.allowMail(), ''));
+    const old = settings.microsoft || {};
+    const input = (label, value, hint) => el('label', {}, label, el('input', { value: value || '', placeholder: hint, maxLength: 300, autocomplete: 'off' }));
+    const tenant = input('Directory (tenant) ID', old.tenantId, '00000000-0000-0000-0000-000000000000'), client = input('Application (client) ID', old.clientId, '00000000-0000-0000-0000-000000000000');
+    const site = input('SharePoint site address (optional)', old.siteHost && `https://${old.siteHost}${old.sitePath}`, 'https://contoso.sharepoint.com/sites/Accounts');
+    const value = (node) => node.querySelector('input').value.trim();
+    return card('Microsoft 365', el('p', {}, status(false)), state.microsoftError && el('p', { className: 'ci-error' }, state.microsoftError),
+      muted('Microsoft only lets an app read mail after your IT team registers it. Ask them for these two IDs; they are not passwords.'),
+      el('div', { className: 'ci-grid' }, tenant, client, site),
+      el('details', {}, el('summary', {}, 'What to send IT'), el('p', {}, 'Please register a single-tenant app in Entra ID with:'), el('ul', {},
+        el('li', {}, 'Platform: Single-page application. Redirect address: ', el('code', {}, location.origin + location.pathname)),
+        el('li', {}, 'Delegated Microsoft Graph permissions: User.Read, Mail.Read, Chat.Read, Calendars.Read'),
+        el('li', {}, 'Only if we use SharePoint: Sites.Selected, with write access to that one site')), el('a', { href: 'https://github.com/punkrockquantum/Dinosaurs-Will-Die/blob/main/docs/SETUP.md', target: '_blank', rel: 'noopener noreferrer' }, 'Full setup guide')),
+      muted('With a SharePoint site, the workspace is shared and kept there. Without one, it stays in this browser. Existing accounts are not copied across.'),
+      button('Sign in with Microsoft', async () => {
+        if (!GUID.test(value(tenant)) || !GUID.test(value(client))) throw Error('Enter both IDs exactly as IT gave them');
+        const microsoft = { tenantId: value(tenant), clientId: value(client), library: 'Playbook' };
+        if (value(site)) {
+          const url = URL.canParse(value(site)) && new URL(value(site));
+          if (!url || url.protocol !== 'https:' || !url.hostname.endsWith('.sharepoint.com') || !/^\/(sites|teams)\/[^/]+/.test(url.pathname)) throw Error('The SharePoint address should look like https://contoso.sharepoint.com/sites/Accounts');
+          Object.assign(microsoft, { siteHost: url.hostname, sitePath: decodeURI(url.pathname.match(/^\/(sites|teams)\/[^/]+/)[0]) });
+        }
+        saveSettings({ microsoft, mode: microsoft.siteHost ? 'sharepoint' : 'local' });
+        if (microsoft.siteHost) { location.reload(); return; }
+        const ms = Sources.microsoft(microsoft);
+        await ms.start();
+        await ms.signIn([...Sources.PROFILE, ...Sources.MAIL]);
+      }, ''));
+  }
+
+  function keyCard(name, type, about, connect) {
+    if (live[type]) return card(name, el('p', {}, status(true)), muted(about), button('Disconnect', () => { live[type] = null; if (type === 'claude') live.research = null; draw(); }));
+    const key = el('input', { type: 'password', autocomplete: 'off', maxLength: 500 });
+    return card(name, el('p', {}, status(false)), muted(about), el('div', { className: 'ci-row ci-form' }, el('label', { className: 'ci-wide' }, `${name} API key`, key), button('Connect', async () => {
+      if (!key.value.trim()) { key.focus(); throw Error('Enter the key'); }
+      await connect(key.value.trim());
+      draw();
+    }, '')), muted('The key is held only while this page is open. You enter it again after a reload.'));
+  }
+
+  function connections() {
+    const head = el('div', { className: 'ci-row ci-split' }, el('div', {}, el('h2', {}, 'Connections'), freshness()));
+    if (store.sample) return [head, card('You are looking at sample data', muted('Real accounts connect to your own workspace, which starts empty and is separate from this one.'), button('Start my workspace', () => { saveSettings({ mode: 'local' }); location.reload(); }, ''))];
+    const auto = el('input', { type: 'checkbox', checked: autoOn(), on: { change: () => { saveSettings({ auto: auto.checked }); dirty = false; draw(); } } });
+    const save = () => {
+      const a = el('a', { href: URL.createObjectURL(new Blob([JSON.stringify({ playbook: 1, files: store.backup() })], { type: 'application/json' })), download: `playbook-backup-${today()}.json` });
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    };
+    const restore = el('input', { type: 'file', accept: '.json', hidden: true, on: { change: async () => {
+      try {
+        const { files } = JSON.parse(await restore.files[0].text());
+        const okay = files && Object.entries(files).every(([path, body]) => /^(approved|proposals)\/[a-z0-9-]+\.json$/.test(path) && typeof body === 'string' && JSON.parse(body));
+        if (!okay) throw Error();
+        if (!confirm('Replace everything in this workspace with the backup?')) return;
+        store.restore(files);
+        await refresh();
+        toast('Backup restored');
+      } catch { toast('That is not a Playbook backup file'); }
+    } } });
+    return [head,
+      state.notes.length ? card('From the last refresh', state.notes.map((n) => muted(n))) : null,
+      el('label', { className: 'ci-check' }, auto, 'Refresh connected accounts every 5 minutes while this page is open'),
+      microsoftCard(),
+      config.mode === 'browser' && keyCard('Clari', 'clari', 'Reads the opportunities whose IDs are set on each account. Set them under Edit details.', async (key) => {
+        live.clari = Sources.clari(key);
+        if (![...state.records.values()].some((r) => r.data.account.clari_opportunities.length)) toast('Connected. Add Clari opportunity IDs to an account to read them.');
+        else syncAll();
+      }),
+      config.mode === 'browser' && keyCard('Claude', 'claude', 'Researches companies on the web, finds facts in your messages and suggests actions. This sends the text of matching messages to Anthropic, so check your company allows it. Without it, messages are only searched for key phrases.', async (key) => {
+        const claude = Sources.claude(key, config.rules);
+        await claude.test();
+        live.claude = claude; live.research = claude;
+      }),
+      isLocal() && card('Spreadsheets', muted('Import .xlsx or .csv exports from Salesforce, Clari or your own reports. A file with an Account column can add all your accounts at once.'), button('Import accounts', () => pickFile(importAccounts))),
+      isLocal() && card('This workspace', muted('Your accounts are saved in this browser on this computer. They are not encrypted, are not shared, and are lost if you clear your browsing data. Use SharePoint for confidential or team data.'),
+        el('div', { className: 'ci-row' }, button('Download a backup', save), button('Restore a backup', () => restore.click()), restore, button('Delete this workspace', () => {
+          if (!confirm('Delete every account and update in this workspace from this browser? This cannot be undone.')) return;
+          store.clear();
+          for (const k of Object.keys(localStorage)) if (k.startsWith(PREFIX)) localStorage.removeItem(k);
+          location.reload();
+        }, 'danger'))),
+    ];
+  }
+
+  // ---- Start ----
+
+  /** Mail access is separate from sign-in, so check whether it has been given. */
+  async function linkMail(ms, account) {
+    live.ms = ms;
+    state.microsoft = account ? account.toLowerCase() : '';
+    try { await ms.token(Sources.MAIL); live.office365 = Sources.office365(ms); } catch { live.office365 = null; }
+  }
+
+  async function boot() {
+    if (config.mode === 'browser' && settings.mode === 'sample') {
+      const role = { superuser: 'SuperUser', contributor: 'Contributor', viewer: 'Viewer' }[sessionStorage.getItem(PREFIX + 'role')];
+      if (!role) { welcome(); return; }
+      const sample = Sources.sample(config.sample);
+      Object.assign(live, { office365: sample.office365, clari: sample.clari, research: sample.research });
+      store = Sources.browserStore(sessionStorage, PREFIX + 'sample:', sample.records);
+      store.sample = true;
+      await enter(store.enter({ name: 'you@sample.example', role }));
+      return;
+    }
+    if (isLocal()) {
+      store = Sources.browserStore(localStorage, PREFIX + 'local:');
+      localStorage.setItem(PREFIX + 'started', '1');
+      if (settings.microsoft) {
+        try {
+          const ms = Sources.microsoft(settings.microsoft);
+          const account = await ms.start();
+          if (account) await linkMail(ms, account.username);
+        } catch (e) { state.microsoftError = `Microsoft sign-in did not finish. ${String(e.message || '').slice(0, 300)}`; }
+      }
+      const first = !Object.keys(localStorage).some((k) => k.startsWith(PREFIX + 'local:approved/'));
+      const ready = enter(store.enter({ name: state.microsoft || 'you', role: 'SuperUser' }));
+      if (state.microsoftError || (first && live.office365)) show('connections');
+      await ready;
+      return;
+    }
+    if (config.mode === 'browser' && settings.mode !== 'sharepoint') { welcome(); return; }
+    store = config.mode === 'demo' ? Sources.serverStore() : Sources.sharePointStore(config.mode === 'browser' ? settings.microsoft : config);
+    const user = await store.start();
+    if (!user) { login(); return; }
+    if (store.ms) await linkMail(store.ms, user.name);
+    await enter(user);
   }
 
   document.body.classList.add('ci-locked');
@@ -900,10 +760,8 @@
     try {
       const response = await fetch('connected/config.json', { cache: 'no-store' });
       if (!response.ok) throw Error('The site settings are missing.');
-      const config = await response.json();
-      store = config.mode === 'browser-demo' ? browserDemoStore() : config.mode === 'demo' ? demoStore() : sharePointStore(config);
-      const user = await store.start();
-      if (user) enter(user); else login();
+      config = await response.json();
+      await boot();
     } catch (e) { login(e.message || 'Sign-in could not start. Reload to try again.'); }
   })();
 })();

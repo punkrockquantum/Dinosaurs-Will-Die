@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from datetime import date, timedelta
+from typing import Any
 
+from .config import Settings
 from .connectors.base import Context, Message, Pulled, load_connector
 from .models import AccountInfo, Action, Fact, Record, Source
 from .scoring import score
@@ -38,12 +40,22 @@ def _records(today: date) -> list[Record]:
         ],
         actions=[Action(title="Send a revised delivery schedule", why="Promised at the last site visit.", priority="High", owner="Account Team", due=ago(20))],
     )  # fmt: skip
-    for record in (northwind, fabrikam):
+    contoso = Record(
+        account=AccountInfo(slug="contoso-health", name="Contoso Health", aliases=["Contoso"], domains=["contoso.example"]),
+        facts=[
+            Fact(kind="person", key="amara osei", title="Amara Osei", value="Chief Technology Officer", senior=True, observed_on=ago(25), source=_src("excel", "stakeholder report")),
+            Fact(kind="opportunity", key="frankfurt recovery site", title="Frankfurt recovery site", value="Proposal · 1.2 MW in Frankfurt · amount 900000", observed_on=ago(6), due=today + timedelta(days=50), owner="Account Team", source=_src("clari", "opportunity")),
+            Fact(kind="interaction", key="design workshop", title="Design workshop", value="Agreed the recovery targets", sentiment=0.7, observed_on=ago(11), source=_src("calendar", "meeting")),
+        ],
+        actions=[Action(title="Reserve the Frankfurt hall", why="The proposal assumes space beside Northwind Cloud.", priority="High", owner="Account Team", due=today + timedelta(days=21))],
+        links=[{"id": "sample-link", "to": "northwind-cloud", "kind": "Depends on", "note": "Uses the capacity left in the Frankfurt hall once Northwind's design is fixed", "title": "Contoso Health: depends on Northwind Cloud"}],
+    )  # fmt: skip
+    for record in (northwind, fabrikam, contoso):
         record.actions[0].baseline_score = score(record, today).value
         record.history = [
             {"date": today.isoformat(), "score": score(record, today).value, "reason": "Sample data created"}
         ]
-    return [northwind, fabrikam]
+    return [northwind, fabrikam, contoso]
 
 
 def seed(store: LocalStore, today: date) -> None:
@@ -78,6 +90,22 @@ class SampleClari:
             source=_src("clari", "opportunity"),
         )  # fmt: skip
         return Pulled(facts=[fact], notes=["Sample opportunity; Clari was not contacted"])
+
+
+def browser_sample(today: date) -> dict[str, Any]:
+    """The same samples for the browser version. The page moves the dates and fills in {name}."""
+    account, context = AccountInfo(slug="any", name="{name}"), Context(Settings(), today=today)
+    record = Record(account=account)
+    return {
+        "built": today.isoformat(),
+        "records": [r.model_dump(mode="json") for r in _records(today)],
+        "messages": [
+            {"id": m.id, "text": m.text, "sent_on": m.sent_on.isoformat(), "source": m.source.model_dump()}
+            for m in SampleOffice365().pull(account, context).messages
+        ],
+        "clari": [f.model_dump(mode="json") for f in SampleClari().pull(account, context).facts],
+        "research": [f.model_dump(mode="json") for f in research(record, today)],
+    }
 
 
 def connector(name: str):

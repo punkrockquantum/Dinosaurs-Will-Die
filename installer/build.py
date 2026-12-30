@@ -18,7 +18,7 @@ HERE = Path(__file__).parent
 ROOT = HERE.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
-from playbook.site import build_browser_demo  # noqa: E402
+from playbook.site import build_browser_workspace  # noqa: E402
 
 REPO = "https://github.com/punkrockquantum/Dinosaurs-Will-Die"
 UV_VERSION = "0.14.0"
@@ -84,7 +84,7 @@ def build(url: str, out: Path) -> None:
         entry.external_attr = 0o100755 << 16
         with zipfile.ZipFile(out / f"Install-Playbook-{system}.zip", "w") as archive:
             archive.writestr(entry, filled("install-playbook.sh"))
-    build_browser_demo(out / "demo")
+    build_browser_workspace(out / "demo")
     (out / ".nojekyll").touch()
 
 

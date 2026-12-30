@@ -98,7 +98,7 @@ class Flag(BaseModel):
 class Proposal(BaseModel):
     id: str = Field(default_factory=new_id)
     account: str
-    type: Literal["fact", "action", "action_update", "playbook"]
+    type: Literal["fact", "action", "action_update", "playbook", "link"]
     payload: dict[str, Any]
     flags: list[Flag] = Field(default_factory=list)
     advice: Literal["approve", "review", "reject"] = "review"
@@ -127,6 +127,7 @@ class Record(BaseModel):
     account: AccountInfo
     facts: list[Fact] = Field(default_factory=list)
     actions: list[Action] = Field(default_factory=list)
+    links: list[dict[str, Any]] = Field(default_factory=list)
     playbook: dict[str, Any] | None = None
     history: list[dict[str, Any]] = Field(default_factory=list)
     audit: list[dict[str, Any]] = Field(default_factory=list)

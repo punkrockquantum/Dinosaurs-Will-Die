@@ -45,14 +45,41 @@ The repository contains only the blank template and made-up sample data.
 
 Use the install page: **https://punkrockquantum.github.io/Dinosaurs-Will-Die/**
 
-Click **Open in browser** to try it immediately with sample data and nothing to install. To run the
-local app on your computer, download the installer for Windows, Mac or Linux and open it. It installs
+Click **Open in browser** to use it with nothing to install; see [Browser workspace](#browser-workspace).
+To run the local app on your computer, download the installer for Windows, Mac or Linux and open it. It installs
 [uv](https://docs.astral.sh/uv/) if it is missing, then the Playbook, a shortcut, and start it with
 sample data. No administrator rights are needed. The installers are not code-signed, so Windows may
 warn first, and a Mac needs **System Settings > Privacy & Security > Open Anyway** the first time.
 
 To update, install again. To remove it, run `uv tool uninstall account-playbook` and delete the
 shortcut.
+
+## Browser workspace
+
+**https://punkrockquantum.github.io/Dinosaurs-Will-Die/demo/** runs entirely in your browser. Choose
+**Start my workspace** for your own accounts, or **Explore sample data**.
+
+- **Overview** shows every account, all open opportunities, and a map of how accounts depend on each
+  other. Links you confirm are solid; links suggested from shared places, owners, contacts or
+  mentions are dashed; links to an account with an open high risk are red.
+- **Connections** is where you connect sources:
+
+  | Source | What you need |
+  | --- | --- |
+  | Outlook, Teams chats and calendar | Two IDs from IT, who register the app once ([setup guide](docs/SETUP.md#browser-workspace-only)) |
+  | Clari | A Clari API key, and the opportunity IDs under **Edit details** on each account |
+  | Claude (web research, message reading, suggested actions) | An Anthropic API key |
+  | Spreadsheets | An `.xlsx` or `.csv` file; one with an `Account` column adds all your accounts |
+
+- **Refresh:** Microsoft 365 and Clari are read every five minutes while the page is open and visible.
+  Spreadsheets update only when you import them again.
+- **Approval:** anything pulled in waits under **Approvals** before it reaches the dashboard.
+- **Without Claude,** messages are only searched for key phrases. With it, the text of messages that
+  mention an account is sent to Anthropic, so check that your company allows this.
+- **Storage:** accounts are saved unencrypted in that browser, on that computer, and are lost if you
+  clear browsing data. Use **Download a backup**, or add a SharePoint site for confidential or team
+  data. API keys are never saved; enter them again after a reload.
+- PowerPoint and Word plans still need the installed version or a shared worker.
 
 ## Quick start: connected demo from this repository
 
@@ -122,7 +149,7 @@ A weighted average out of 100:
 
 Components without data are excluded, and no score is shown until at least 50% of the weight is
 covered. The formula is a starting point; update `playbook/scoring.py` and
-`playbook/web/connected.js` together (a test fails if they diverge).
+`playbook/web/logic.js` together (a test fails if they diverge).
 
 ### Excel reports
 
@@ -143,6 +170,7 @@ its name to `Request.type` in `playbook/models.py`, and add a trigger button in
 - **Offline mode:** **Save Draft** stores data in your browser's local storage for that origin;
   drafts saved from `index.html` opened as a file do not carry over to the executable (use **Export
   JSON** / **Import** to move them).
+- **Browser workspace:** account data stays in your browser unless you add a SharePoint site.
 - **Connected mode:** account data stays in your SharePoint library behind Microsoft sign-in. See
   [docs/SETUP.md](docs/SETUP.md) for privacy and permission details.
 - **Public repository:** do not commit exported customer JSON or API keys.

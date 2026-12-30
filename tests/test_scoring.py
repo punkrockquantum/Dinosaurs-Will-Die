@@ -1,5 +1,6 @@
 """The browser and Python must agree on scores, and approvals must behave safely."""
 
+import io
 import json
 import random
 import shutil
@@ -7,14 +8,20 @@ import subprocess
 from datetime import date, timedelta
 from pathlib import Path
 
+import httpx
 import pytest
+from openpyxl import Workbook
 
+from playbook.config import Settings
+from playbook.connectors.base import Context
+from playbook.connectors.clari import ClariConnector
+from playbook.connectors.excel import COLUMNS, SENIOR, TYPES, parse_workbook
 from playbook.demo import _records
-from playbook.models import Action, Fact, Proposal, Record, Source
+from playbook.models import AccountInfo, Action, Fact, Proposal, Record, Source
 from playbook.scoring import score
 
 TODAY = date(2026, 6, 1)
-JS = Path(__file__).parents[1] / "playbook" / "web" / "connected.js"
+JS = Path(__file__).parents[1] / "playbook" / "web" / "logic.js"
 needs_node = pytest.mark.skipif(not shutil.which("node"), reason="node is not installed")
 
 
@@ -157,6 +164,120 @@ def test_browser_office365_pull_filters_and_extracts():
     """
     result = node(script, {})
     assert result["notes"] == []
-    systems = {f["source"]["system"] for f in result["facts"]}
-    assert systems == {"outlook", "teams", "calendar"}
-    assert all("Private" not in f["source"]["label"] for f in result["facts"])
+    assert [m["source"]["system"] for m in result["messages"]] == ["outlook", "teams"]
+    assert [f["source"]["system"] for f in result["facts"]] == ["calendar"]
+    assert "Private" not in json.dumps(result)
+
+
+@needs_node
+def test_browser_and_python_recognise_each_others_items():
+    facts = [f for r in _records(TODAY) for f in r.facts]
+    browser = node(
+        "Promise.all(x.map(m.factMark)).then(r=>console.log(JSON.stringify(r)))",
+        [f.model_dump(mode="json") for f in facts],
+    )
+    assert browser == [f.fingerprint() for f in facts]
+
+
+ROWS = [
+    ["Quarterly report"],
+    [],
+    ["Account Name", "Opportunity Name", "Stage", "Amount", "Close Date", "Last Modified", "Owner"],
+    ["Acme Labs", "Phase 2", "Proposal", 1200000, "2026-09-01", "2026-05-20", "Jo"],
+    ["Acme Labs", "Phase 3", "Idea", None, None, "03/04/2026", None],
+]
+
+
+def without_ids(facts):
+    return [{k: v for k, v in f.items() if k != "id"} for f in facts]
+
+
+@needs_node
+def test_browser_and_python_read_spreadsheets_alike():
+    book = Workbook()
+    book.active.title = "Deals"
+    for row in ROWS:
+        book.active.append(row)
+    out = io.BytesIO()
+    book.save(out)
+    ours = parse_workbook(out.getvalue(), AccountInfo(slug="a", name="Acme Labs"), "r.xlsx")
+    rules = {"columns": COLUMNS, "types": TYPES, "senior": SENIOR.pattern}
+    theirs = node(
+        "console.log(JSON.stringify(m.sheetFacts([{name:'Deals',rows:x.rows}],'r.xlsx',x.rules)))",
+        {"rows": ROWS, "rules": rules},
+    )
+    assert without_ids(i["fact"] for i in theirs["items"]) == without_ids(f.model_dump(mode="json") for f in ours.facts)
+    assert {i["account"] for i in theirs["items"]} == {"Acme Labs"} and len(theirs["notes"]) == 1
+
+
+@needs_node
+def test_browser_and_python_read_clari_alike():
+    fields = {"name": "Acme expansion", "stagename": {"name": "Proposal"}, "amount": 5, "closedate": "2026-09-01"}
+    rows = [
+        {
+            "id": "Ab1",
+            "crmScore": {"score": 70},
+            "fields": [{"id": f"opportunity.{k}", "value": v} for k, v in fields.items()],
+        }
+    ]
+    client = httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=rows)))
+    account = AccountInfo(slug="a", name="Acme", clari_opportunities=["Ab1"])
+    ours = ClariConnector(client).pull(account, Context(Settings(clari_key="k"), today=TODAY))
+    theirs = node("console.log(JSON.stringify(m.clariFacts(x,'2026-06-01')))", rows)
+    assert without_ids(theirs) == without_ids(f.model_dump(mode="json") for f in ours.facts)
+
+
+@needs_node
+def test_browser_drops_model_answers_without_support():
+    good = {
+        "kind": "risk",
+        "key": "Late  Fibre",
+        "title": "Fibre is late",
+        "value": "v",
+        "severity": "High",
+        "message": "1",
+        "excerpt": "the fibre is late",
+    }
+    answers = [good, good | {"excerpt": "they are cancelling"}, good | {"kind": "gossip"}, good | {"message": "9"}]
+    result = node(
+        "m.factsFromMessages(async()=>x.a,'s',{name:'Acme'},x.m).then(r=>console.log(JSON.stringify(r)))",
+        {
+            "a": answers,
+            "m": [
+                {
+                    "id": "z",
+                    "text": "Sadly the fibre is late.",
+                    "sent_on": "2026-05-30",
+                    "source": {"system": "teams", "label": "l", "url": ""},
+                }
+            ],
+        },
+    )
+    assert [f["key"] for f in result["facts"]] == ["late fibre"] and result["dropped"] == 3
+
+
+@needs_node
+def test_overview_finds_opportunities_and_links():
+    records = [r.model_dump(mode="json") for r in _records(TODAY)]
+    result = node(
+        "const l=m.findLinks(x);console.log(JSON.stringify({o:m.opportunities(x,'2026-06-01'),l,w:l.map(i=>m.linkWarning(i,x,'2026-06-01'))}))",
+        records,
+    )
+    assert [(o["account"], o["mw"], o["money"]) for o in result["o"]] == [
+        ("Contoso Health", 1.2, 900000), ("Northwind Cloud", 2.4, 0), ("Fabrikam AI", 6, 0),
+    ]  # fmt: skip
+    confirmed, suggested = result["l"]
+    assert (confirmed["from"], confirmed["to"], confirmed["confirmed"]) == ("contoso-health", "northwind-cloud", True)
+    assert "Liquid cooling" in result["w"][0]
+    assert {suggested["from"], suggested["to"]} == {"fabrikam-ai", "contoso-health"}
+    assert suggested["why"] == ["Account Team has open work on both"]
+
+
+@needs_node
+def test_links_are_added_once_and_can_be_removed():
+    record = _records(TODAY)[0]
+    link = {"id": "L", "to": "fabrikam-ai", "kind": "Depends on", "note": "", "title": "t"}
+    added = decide(record, Proposal(account="northwind-cloud", type="link", payload=link))
+    assert added.links == [link]
+    gone = decide(added, Proposal(account="northwind-cloud", type="link", payload=link | {"removed": True}))
+    assert gone.links == [] and len(gone.audit) == 2

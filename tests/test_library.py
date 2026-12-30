@@ -400,8 +400,9 @@ def test_site_keeps_the_original_page_and_is_not_indexed(tmp_path):
     )
     build_site(tmp_path, settings)
     page = (tmp_path / "index.html").read_bytes().decode()
+    assert "api.clari.com" not in page and "api.anthropic.com" not in page
     assert 'name="robots" content="noindex' in page
-    added = [r'<head>(<meta name="robots".*?connected\.css">)', r'(<script src="connected/connected\.js"></script>)']
+    added = [r'<head>(<meta name="robots".*?connected\.css">)', r'((?:<script src="connected/\w+\.js"></script>)+)']
     for pattern in added:
         page = page.replace(re.search(pattern, page, re.S).group(1), "", 1)
     assert page == (Path(__file__).parents[1] / "index.html").read_bytes().decode()

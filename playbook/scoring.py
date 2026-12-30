@@ -1,6 +1,6 @@
 """Relationship heat score.
 
-The same formula is in web/connected.js so the dashboard works without a server;
+The same formula is in web/logic.js so the dashboard works without a server;
 tests/test_scoring.py runs both and fails if they ever differ.
 """
 

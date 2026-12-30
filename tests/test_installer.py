@@ -1,5 +1,6 @@
 import hashlib
 import importlib.util
+import json
 import re
 import shutil
 import subprocess
@@ -61,6 +62,7 @@ def test_page_needs_no_terminal(site):
     assert "curl" not in page
     assert 'href="demo/"' in page
     assert (site / "demo" / "index.html").is_file()
-    assert '"browser-demo"' in (site / "demo" / "connected" / "config.json").read_text("utf-8")
+    config = json.loads((site / "demo" / "connected" / "config.json").read_text("utf-8"))
+    assert config["mode"] == "browser" and len(config["sample"]["records"]) == 3
     for name in re.findall(r'href="([^":]+)" download', page):
         assert (site / name).is_file()

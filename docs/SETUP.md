@@ -9,7 +9,7 @@ Entra ID and SharePoint.
 | --- | --- | --- |
 | Dashboard page | GitHub Pages, or any internal web server | No account data and no secrets; reads Outlook, Teams chats and calendar directly in the browser |
 | Account data | A SharePoint document library | Approved facts, pending updates, plans |
-| Worker (optional) | One shared computer or a user's computer | Needed only for AI extraction, web research, Clari, Excel and PowerPoint/Word plans |
+| Worker (optional) | One shared computer or a user's computer | Needed for PowerPoint/Word plans, and on `/app/` also for AI extraction, web research, Clari and Excel |
 
 The page signs people in with Microsoft and reads SharePoint directly as that person. SharePoint
 permissions, not the page, decide who can see or change data.
@@ -18,6 +18,21 @@ GitHub Pages is public. Anyone with the link can load the empty page and its sou
 the tenant, client and site names in its settings. The page asks search engines not to index it,
 which is a request and not a lock. To hide the page itself, host the built `site` folder inside
 your network instead; nothing else changes.
+
+## Browser workspace only
+
+To let people connect Outlook, Teams chats and calendar in the browser workspace, only this is needed:
+
+1. Create a single-tenant app registration with a **Single-page application** redirect address of
+   `https://<owner>.github.io/<repository>/demo/`, including the final slash.
+2. Add the delegated permissions `User.Read`, `Mail.Read`, `Chat.Read` and `Calendars.Read`.
+3. Give users the **Directory (tenant) ID** and **Application (client) ID**. They enter both under
+   **Connections**. Neither is a secret.
+
+Without SharePoint, each person's workspace is saved unencrypted in their own browser. To share it,
+follow step 2 below as well, add `Sites.Selected`, and enter the site address under **Connections**.
+
+The rest of this guide sets up the shared dashboard at `/app/`.
 
 ## 1. Register the app in Entra ID
 
