@@ -8,8 +8,6 @@ on:
     paths: [installer/**, playbook/**, tests/**, index.html, pyproject.toml, uv.lock, .github/workflows/pages.yml]
 permissions:
   contents: read
-concurrency:
-  group: pages
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -61,6 +59,7 @@ jobs:
     # Until Pages is switched on, pushes still run the tests above but do not try to publish.
     if: github.event_name == 'workflow_dispatch' || github.event.repository.has_pages
     runs-on: ubuntu-latest
+    concurrency: pages
     permissions:
       contents: read
       pages: write
